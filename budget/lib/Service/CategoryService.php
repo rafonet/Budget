@@ -512,23 +512,39 @@ class CategoryService extends AbstractCrudService {
     /**
      * Update a single category's budget within a snapshot month.
      */
-    public function updateSnapshotBudget(string $userId, int $categoryId, string $month, ?float $amount, ?string $period = null): BudgetSnapshot {
+     public function updateSnapshotBudget(
+        string $userId,
+        int $categoryId,
+        string $month,
+        ?float $amount,
+        ?string $period = null
+    ): BudgetSnapshot {
         $snapshots = $this->budgetSnapshotMapper->findByMonth($userId, $month);
+
+        // If this month has no snapshot yet, create one for the actual owner.
+        if (empty($snapshots)) {
+            $this->createBudgetSnapshot($userId, $month);
+            $snapshots = $this->budgetSnapshotMapper->findByMonth($userId, $month);
+        }
+
         foreach ($snapshots as $snapshot) {
             if ($snapshot->getCategoryId() === $categoryId) {
                 if ($amount !== null) {
                     $snapshot->setAmount($amount);
                 }
+
                 if ($period !== null) {
                     $snapshot->setPeriod($period);
                 }
+
                 return $this->budgetSnapshotMapper->update($snapshot);
             }
         }
 
-        throw new \Exception($this->l->t('No budget snapshot found for this category and month'));
+        throw new \Exception(
+            $this->l->t('No budget snapshot found for this category and month')
+        );
     }
-
     /**
      * Resolve the effective budget for a category at a given month.
      * Returns snapshot value if one applies, otherwise category default.

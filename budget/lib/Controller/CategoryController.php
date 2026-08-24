@@ -35,7 +35,7 @@ class CategoryController extends Controller {
      * aggregates) stay owner-only. Any field not listed here is stripped from a
      * recipient's update, so the restriction is fail-closed.
      */
-    private const RECIPIENT_WRITABLE_FIELDS = ['name', 'icon', 'color', 'sortOrder'];
+    private const RECIPIENT_WRITABLE_FIELDS = ['name', 'icon', 'color', 'sortOrder','budgetAmount', 'budgetPeriod','budgetRollover'];
 
     private CategoryService $service;
     private ValidationService $validationService;
@@ -618,23 +618,55 @@ class CategoryController extends Controller {
      * Update a single category budget within a snapshot.
      * @NoAdminRequired
      */
-    #[UserRateLimit(limit: 30, period: 60)]
+ #[UserRateLimit(limit: 30, period: 60)]
     public function updateSnapshotBudget(string $month, int $categoryId, ?float $amount = null, ?string $period = null): DataResponse {
         try {
             if (!preg_match('/^\d{4}-\d{2}$/', $month)) {
-                return new DataResponse(['error' => $this->l->t('Invalid month format. Use YYYY-MM')], Http::STATUS_BAD_REQUEST);
+                return new DataResponse(
+                    ['error' => $this->l->t('Invalid month format. Use YYYY-MM')],
+                    Http::STATUS_BAD_REQUEST
+                );
             }
 
             if ($period !== null) {
                 $validPeriods = ['monthly', 'weekly', 'yearly', 'quarterly'];
                 if (!in_array($period, $validPeriods, true)) {
-                    return new DataResponse(['error' => $this->l->t('Invalid budget period')], Http::STATUS_BAD_REQUEST);
+                    return new DataResponse(
+                        ['error' => $this->l->t('Invalid budget period')],
+                        Http::STATUS_BAD_REQUEST
+                    );
                 }
             }
 
-            $snapshot = $this->service->updateSnapshotBudget($this->userId, $categoryId, $month, $amount, $period);
+            // Require write access to the category.
+            $this->requireWriteAccess('category', $categoryId);
+
+            // For a shared category, operate on the owner's budget snapshot.
+           $owner = $this->granularShareService->resolveOwner(
+                $this->userId,
+                'category',
+                $categoryId
+            ) ?? $this->userId;
+
+            $snapshot = $this->service->updateSnapshotBudget(
+                $owner,
+                $categoryId,
+                $month,
+                $amount,
+                $period
+            );
+
             return new DataResponse($snapshot);
-        } catch (\Exception $e) {
+        }
+        catch (ReadOnlyShareException $e) {
+            return $this->handleError(
+                $e,
+                $this->l->t('Failed to update budget snapshot'),
+                Http::STATUS_FORBIDDEN,
+                ['categoryId' => $categoryId]
+            );
+        }
+        catch (\Exception $e) {
             return $this->handleValidationError($e);
         }
     }
