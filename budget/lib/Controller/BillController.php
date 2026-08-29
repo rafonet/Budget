@@ -317,6 +317,11 @@ class BillController extends Controller {
             );
 
             return new DataResponse($bill, Http::STATUS_CREATED);
+        } catch (\InvalidArgumentException $e) {
+            // Validation that lives only in the service (the dynamic amount-type
+            // rules) would otherwise reach the generic catch below and lose its
+            // message, leaving the user with no way to tell what was wrong (#362).
+            return $this->handleError($e, $e->getMessage(), Http::STATUS_BAD_REQUEST);
         } catch (\Exception $e) {
             return $this->handleError($e, $this->l->t('Failed to create bill'));
         }
@@ -606,6 +611,9 @@ class BillController extends Controller {
 
             $bill = $this->service->update($id, $this->getEffectiveUserId(), $updates);
             return new DataResponse($bill);
+        } catch (\InvalidArgumentException $e) {
+            // Same as create(): service-only validation keeps its message (#362).
+            return $this->handleError($e, $e->getMessage(), Http::STATUS_BAD_REQUEST, ['billId' => $id]);
         } catch (\Exception $e) {
             return $this->handleError($e, $this->l->t('Failed to update bill'), Http::STATUS_BAD_REQUEST, ['billId' => $id]);
         }
@@ -701,7 +709,10 @@ class BillController extends Controller {
             $createdTransactionIds = $params['createdTransactionIds'] ?? [];
 
             if ($previousState === null || !is_array($previousState)) {
-                return new DataResponse(['error' => $this->l->t('Missing previous state')], Http::STATUS_BAD_REQUEST);
+                // No in-memory undo data (a reload lost the toast) — fall back
+                // to the snapshot persisted by markPaid (#365)
+                $bill = $this->service->markUnpaid($id, $this->getEffectiveUserId());
+                return new DataResponse($bill);
             }
 
             $hadScheduledTransaction = (bool) ($params['hadScheduledTransaction'] ?? false);
@@ -714,8 +725,30 @@ class BillController extends Controller {
                 $hadScheduledTransaction
             );
             return new DataResponse($bill);
+        } catch (\InvalidArgumentException $e) {
+            // Service-only validation keeps its message (#362)
+            return $this->handleError($e, $e->getMessage(), Http::STATUS_BAD_REQUEST, ['billId' => $id]);
         } catch (\Exception $e) {
             return $this->handleError($e, $this->l->t('Failed to undo mark as paid'), Http::STATUS_BAD_REQUEST, ['billId' => $id]);
+        }
+    }
+
+    /**
+     * Durable "mark as unpaid": revert the last payment from the snapshot
+     * persisted on the bill (#365)
+     * @NoAdminRequired
+     */
+    #[UserRateLimit(limit: 30, period: 60)]
+    public function markUnpaid(int $id): DataResponse {
+        try {
+            $this->requireWriteAccess('bill', $id);
+            $bill = $this->service->markUnpaid($id, $this->getEffectiveUserId());
+            return new DataResponse($bill);
+        } catch (\InvalidArgumentException $e) {
+            // Service-only validation keeps its message (#362)
+            return $this->handleError($e, $e->getMessage(), Http::STATUS_BAD_REQUEST, ['billId' => $id]);
+        } catch (\Exception $e) {
+            return $this->handleError($e, $this->l->t('Failed to mark bill as unpaid'), Http::STATUS_BAD_REQUEST, ['billId' => $id]);
         }
     }
 

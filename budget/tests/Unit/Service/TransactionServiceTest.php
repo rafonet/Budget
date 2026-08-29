@@ -29,6 +29,8 @@ class TransactionServiceTest extends TestCase {
     private $splitMapper;
     /** @var array<int, Account> per-test accounts served by the findById stub */
     private array $accountById = [];
+    /** @var array<int, array<int, array<string, mixed>>> per-test split parts served by findByTransactionIds */
+    private array $splitsByTransactionId = [];
 
     protected function setUp(): void {
         $this->mapper = $this->createMock(TransactionMapper::class);
@@ -40,8 +42,13 @@ class TransactionServiceTest extends TestCase {
             fn(int $id) => $this->accountById[$id] ?? $this->makeAccount()
         );
         $this->transactionTagMapper = $this->createMock(TransactionTagMapper::class);
+        $this->splitsByTransactionId = [];
         $splitMapper = $this->createMock(\OCA\Budget\Db\TransactionSplitMapper::class);
-        $splitMapper->method('findByTransactionIds')->willReturn([]);
+        // Seeded map rather than a fixed return: a stub set here cannot be
+        // replaced from a test, so tests fill $this->splitsByTransactionId.
+        $splitMapper->method('findByTransactionIds')->willReturnCallback(
+            fn(array $ids) => array_intersect_key($this->splitsByTransactionId, array_flip($ids))
+        );
         $this->splitMapper = $splitMapper;
         $this->expenseShareMapper = $this->createMock(ExpenseShareMapper::class);
         $dismissedImportMapper = $this->createMock(DismissedImportMapper::class);
@@ -536,6 +543,78 @@ class TransactionServiceTest extends TestCase {
         $this->service->delete(1, 'user1');
 
         $this->assertTrue($deleteHappenedBeforeRecalc);
+    }
+
+    // ===== deleteAsAccountOwner() / unlinkBillAsAccountOwner() (#334, #365 review) =====
+
+    public function testDeleteAsAccountOwnerScopesTheDeleteToTheAccountOwner(): void {
+        // markPaid creates a shared-account bill's transactions under the
+        // ACCOUNT owner (#334); the revert must delete under that same owner,
+        // not the acting user, or the owner-scoped find never sees the row.
+        $tx = $this->makeTransaction(['id' => 55, 'accountId' => 10]);
+        $this->accountById[10] = $this->makeAccount(['id' => 10, 'userId' => 'account-owner']);
+        $this->mapper->method('findById')->with(55)->willReturn($tx);
+        $this->mapper->expects($this->once())->method('find')->with(55, 'account-owner')->willReturn($tx);
+        $this->mapper->method('getNetChangeAll')->willReturn(0.0);
+        $this->accountMapper->method('find')->willReturn($this->makeAccount(['id' => 10, 'userId' => 'account-owner']));
+        $this->mapper->expects($this->once())->method('delete');
+
+        $this->assertTrue($this->service->deleteAsAccountOwner(55));
+    }
+
+    public function testDeleteAsAccountOwnerLeavesMaterialisedPlaceholderAlone(): void {
+        // A scheduled placeholder tracked in a payment snapshot may have
+        // become a real (possibly reconciled) ledger row months later — with
+        // $onlyIfScheduled it must be left untouched.
+        $tx = $this->makeTransaction(['id' => 56, 'accountId' => 10]);
+        $tx->setStatus('cleared');
+        $this->mapper->method('findById')->with(56)->willReturn($tx);
+        $this->mapper->expects($this->never())->method('delete');
+
+        $this->assertFalse($this->service->deleteAsAccountOwner(56, true));
+    }
+
+    public function testDeleteAsAccountOwnerDeletesAStillScheduledPlaceholder(): void {
+        $tx = $this->makeTransaction(['id' => 56, 'accountId' => 10]);
+        $tx->setStatus('scheduled');
+        $this->mapper->method('findById')->with(56)->willReturn($tx);
+        $this->mapper->method('find')->willReturn($tx);
+        $this->mapper->method('getNetChangeAll')->willReturn(0.0);
+        $this->accountMapper->method('find')->willReturn($this->makeAccount());
+        $this->mapper->expects($this->once())->method('delete');
+
+        $this->assertTrue($this->service->deleteAsAccountOwner(56, true));
+    }
+
+    public function testDeleteAsAccountOwnerThrowsWhenRowIsGone(): void {
+        $this->mapper->method('findById')->willReturn(null);
+
+        $this->expectException(DoesNotExistException::class);
+
+        $this->service->deleteAsAccountOwner(999);
+    }
+
+    public function testUnlinkBillAsAccountOwnerClearsTheBillLink(): void {
+        // Reverting a payment that LINKED an imported transaction must not
+        // delete the row — it predates the payment. Only the linkage goes.
+        $tx = $this->makeTransaction(['id' => 77, 'accountId' => 10, 'billId' => 9]);
+        $this->accountById[10] = $this->makeAccount(['id' => 10, 'userId' => 'account-owner']);
+        $this->mapper->method('findById')->with(77)->willReturn($tx);
+        $this->mapper->expects($this->once())->method('find')->with(77, 'account-owner')->willReturn($tx);
+        $this->mapper->expects($this->once())->method('update')
+            ->willReturnCallback(function (Transaction $updated) {
+                $this->assertNull($updated->getBillId());
+                return $updated;
+            });
+
+        $this->service->unlinkBillAsAccountOwner(77);
+    }
+
+    public function testUnlinkBillAsAccountOwnerIgnoresAMissingRow(): void {
+        $this->mapper->method('findById')->willReturn(null);
+        $this->mapper->expects($this->never())->method('update');
+
+        $this->service->unlinkBillAsAccountOwner(999);
     }
 
     // ===== createFromBill() =====
@@ -1558,5 +1637,259 @@ class TransactionServiceTest extends TestCase {
         $this->mapper->expects($this->once())->method('delete')->with($stray);
 
         $this->service->clearScheduledBillTransaction('user1', 7, '2026-08-15');
+    }
+
+    // ===== split shares under a category filter (#359) =====
+
+    /**
+     * @param array<string, mixed> $filters
+     * @return array<string, mixed> the single returned row
+     */
+    private function findOneWithFilters(array $filters, array $row): array {
+        $this->mapper->method('findWithFilters')->willReturn([
+            'transactions' => [$row],
+            'total' => 1,
+        ]);
+
+        $result = $this->service->findWithFilters('user1', $filters, 25, 0);
+
+        return $result['transactions'][0];
+    }
+
+    private function splitRow(): array {
+        return ['id' => 7, 'accountId' => 10, 'isSplit' => true, 'amount' => 82.40, 'type' => 'debit'];
+    }
+
+    public function testCategoryFilterAttachesTheShareBelongingToThatCategory(): void {
+        $this->splitsByTransactionId[7] = [
+            ['categoryId' => 3, 'categoryName' => 'Groceries', 'amount' => 12.40],
+            ['categoryId' => 9, 'categoryName' => 'Household', 'amount' => 70.00],
+        ];
+
+        $row = $this->findOneWithFilters(['category' => '3'], $this->splitRow());
+
+        $this->assertSame(12.40, $row['matchedSplitAmount']);
+        $this->assertSame('Groceries', $row['matchedSplitCategoryName']);
+        $this->assertSame(82.40, $row['amount'], 'the row is still the whole transaction');
+        $this->assertTrue($row['splitCategories'][0]['matched']);
+        $this->assertFalse($row['splitCategories'][1]['matched']);
+    }
+
+    public function testTwoPartsInTheFilteredCategoryAreSummedOnce(): void {
+        // A receipt with two grocery lines is one row, at one figure — the
+        // predicate is an EXISTS precisely so it cannot become two.
+        $this->splitsByTransactionId[7] = [
+            ['categoryId' => 3, 'categoryName' => 'Groceries', 'amount' => 12.40],
+            ['categoryId' => 3, 'categoryName' => 'Groceries', 'amount' => 5.60],
+            ['categoryId' => 9, 'categoryName' => 'Household', 'amount' => 64.40],
+        ];
+
+        $row = $this->findOneWithFilters(['category' => '3'], $this->splitRow());
+
+        $this->assertSame(18.0, $row['matchedSplitAmount']);
+        $this->assertSame('Groceries', $row['matchedSplitCategoryName']);
+    }
+
+    public function testCommaIdListMatchesAPartInAnyListedCategory(): void {
+        // A pie-chart drill-down from an aggregated slice passes the parent plus
+        // its subcategories (#317).
+        $this->splitsByTransactionId[7] = [
+            ['categoryId' => 9, 'categoryName' => 'Household', 'amount' => 70.00],
+            ['categoryId' => 3, 'categoryName' => 'Groceries', 'amount' => 12.40],
+        ];
+
+        $row = $this->findOneWithFilters(['category' => '3,4,5'], $this->splitRow());
+
+        $this->assertSame(12.40, $row['matchedSplitAmount']);
+    }
+
+    public function testNegativeSplitPartKeepsItsSign(): void {
+        // A receipt's discount line is a negative part of an expense.
+        $this->splitsByTransactionId[7] = [
+            ['categoryId' => 3, 'categoryName' => 'Savings', 'amount' => -3.50],
+            ['categoryId' => 9, 'categoryName' => 'Household', 'amount' => 85.90],
+        ];
+
+        $row = $this->findOneWithFilters(['category' => '3'], $this->splitRow());
+
+        $this->assertSame(-3.50, $row['matchedSplitAmount']);
+    }
+
+    public function testZeroShareIsReportedRatherThanTreatedAsNoMatch(): void {
+        $this->splitsByTransactionId[7] = [
+            ['categoryId' => 3, 'categoryName' => 'Groceries', 'amount' => 0.0],
+            ['categoryId' => 9, 'categoryName' => 'Household', 'amount' => 82.40],
+        ];
+
+        $row = $this->findOneWithFilters(['category' => '3'], $this->splitRow());
+
+        $this->assertArrayHasKey('matchedSplitAmount', $row);
+        $this->assertSame(0.0, $row['matchedSplitAmount']);
+    }
+
+    public function testNoShareWhenNoPartIsInTheFilteredCategory(): void {
+        $this->splitsByTransactionId[7] = [
+            ['categoryId' => 9, 'categoryName' => 'Household', 'amount' => 82.40],
+        ];
+
+        $row = $this->findOneWithFilters(['category' => '3'], $this->splitRow());
+
+        $this->assertArrayNotHasKey('matchedSplitAmount', $row);
+        $this->assertFalse($row['splitCategories'][0]['matched']);
+    }
+
+    public function testUnfilteredListCarriesTheSplitPartsButNoShare(): void {
+        $this->splitsByTransactionId[7] = [
+            ['categoryId' => 3, 'categoryName' => 'Groceries', 'amount' => 12.40],
+            ['categoryId' => 9, 'categoryName' => 'Household', 'amount' => 70.00],
+        ];
+
+        $row = $this->findOneWithFilters([], $this->splitRow());
+
+        $this->assertArrayNotHasKey('matchedSplitAmount', $row);
+        $this->assertCount(2, $row['splitCategories']);
+        $this->assertArrayNotHasKey('matched', $row['splitCategories'][0]);
+    }
+
+    public function testUncategorizedFilterAttachesNoShare(): void {
+        $this->splitsByTransactionId[7] = [
+            ['categoryId' => 3, 'categoryName' => 'Groceries', 'amount' => 12.40],
+        ];
+
+        $row = $this->findOneWithFilters(['category' => 'uncategorized'], $this->splitRow());
+
+        $this->assertArrayNotHasKey('matchedSplitAmount', $row);
+    }
+
+    public function testUnsplitRowIsUntouchedByACategoryFilter(): void {
+        $row = $this->findOneWithFilters(
+            ['category' => '3'],
+            ['id' => 8, 'accountId' => 10, 'isSplit' => false, 'amount' => 20.0, 'type' => 'debit']
+        );
+
+        $this->assertArrayNotHasKey('matchedSplitAmount', $row);
+        $this->assertArrayNotHasKey('splitCategories', $row);
+    }
+
+    // ===== tri-state isSplit resolved to a real boolean (#360) =====
+
+    public function testNullFlagRowWithPartsResolvesToSplitWithCategoriesAttached(): void {
+        // A pre-#351 import carries NULL rather than false/true; it must
+        // still surface as a split once its parts actually come back.
+        $this->splitsByTransactionId[7] = [
+            ['categoryId' => 3, 'categoryName' => 'Groceries', 'amount' => 12.40],
+            ['categoryId' => 9, 'categoryName' => 'Household', 'amount' => 70.00],
+        ];
+
+        $row = $this->findOneWithFilters(
+            [],
+            ['id' => 7, 'accountId' => 10, 'isSplit' => null, 'amount' => 82.40, 'type' => 'debit']
+        );
+
+        $this->assertTrue($row['isSplit']);
+        $this->assertCount(2, $row['splitCategories']);
+    }
+
+    public function testNullFlagRowWithNoPartsResolvesToNotSplit(): void {
+        // No parts come back for this id — a NULL flag is not, on its own,
+        // enough to call the row a split.
+        $row = $this->findOneWithFilters(
+            [],
+            ['id' => 9, 'accountId' => 10, 'isSplit' => null, 'amount' => 20.0, 'type' => 'debit']
+        );
+
+        $this->assertFalse($row['isSplit']);
+        $this->assertArrayNotHasKey('splitCategories', $row);
+    }
+
+    public function testPartWithNoCategoryNeverMatches(): void {
+        $this->splitsByTransactionId[7] = [
+            ['categoryId' => null, 'categoryName' => null, 'amount' => 12.40],
+            ['categoryId' => 3, 'categoryName' => 'Groceries', 'amount' => 70.00],
+        ];
+
+        $row = $this->findOneWithFilters(['category' => '3'], $this->splitRow());
+
+        $this->assertSame(70.00, $row['matchedSplitAmount']);
+        $this->assertFalse($row['splitCategories'][0]['matched']);
+    }
+
+    // ===== delete cascades to splits (#359) =====
+
+    /**
+     * None of these tables has a foreign key, and every cleanup query — factory
+     * reset included — finds its rows by joining back through
+     * budget_transactions. A row left behind has no transaction to join to, so
+     * it survives everything and is unreachable forever. The cascade is the
+     * only thing standing between a delete and a permanent leak.
+     */
+    public function testDeleteRemovesTheTransactionsSplitRows(): void {
+        $tx = $this->makeTransaction(['id' => 7]);
+        $this->mapper->method('find')->willReturn($tx);
+        $this->mapper->method('getNetChangeAll')->willReturn(0.0);
+        $this->accountMapper->method('find')->willReturn($this->makeAccount());
+
+        $this->splitMapper->expects($this->once())
+            ->method('deleteByTransaction')
+            ->with(7);
+
+        $this->service->delete(7, 'user1');
+    }
+
+    public function testDeleteRemovesSplitRowsBeforeTheTransactionItself(): void {
+        // Reversed, the lookup would have nothing left to find.
+        $tx = $this->makeTransaction(['id' => 7]);
+        $this->mapper->method('find')->willReturn($tx);
+        $this->mapper->method('getNetChangeAll')->willReturn(0.0);
+        $this->accountMapper->method('find')->willReturn($this->makeAccount());
+
+        $order = [];
+        $this->splitMapper->method('deleteByTransaction')
+            ->willReturnCallback(function () use (&$order) {
+                $order[] = 'splits';
+            });
+        $this->mapper->method('delete')->willReturnCallback(function ($arg) use (&$order) {
+            $order[] = 'transaction';
+            return $arg;
+        });
+
+        $this->service->delete(7, 'user1');
+
+        $this->assertSame(['splits', 'transaction'], $order);
+    }
+
+    /**
+     * A bill with a split template puts real split rows on every placeholder it
+     * generates, and this path went straight to the mapper and cascaded
+     * nothing at all.
+     */
+    public function testDeletingABillsScheduledTransactionsTakesTheirSplits(): void {
+        $first = $this->makeTransaction(['id' => 11, 'status' => 'scheduled']);
+        $second = $this->makeTransaction(['id' => 12, 'status' => 'scheduled']);
+        $this->mapper->method('findAllScheduledByBillId')->willReturn([$first, $second]);
+
+        $deleted = [];
+        $this->splitMapper->method('deleteByTransaction')
+            ->willReturnCallback(function (int $id) use (&$deleted) {
+                $deleted[] = $id;
+            });
+
+        $this->service->deleteScheduledBillTransactions(44);
+
+        $this->assertSame([11, 12], $deleted);
+    }
+
+    public function testDeletingABillsScheduledTransactionsTakesTheirTagsAndAttachments(): void {
+        $tx = $this->makeTransaction(['id' => 11, 'status' => 'scheduled']);
+        $this->mapper->method('findAllScheduledByBillId')->willReturn([$tx]);
+
+        $this->transactionTagMapper->expects($this->once())
+            ->method('deleteByTransaction')
+            ->with(11);
+        $this->attachmentMapper->expects($this->once())
+            ->method('deleteByTransaction')
+            ->with(11, 'user1');
+
+        $this->service->deleteScheduledBillTransactions(44);
     }
 }

@@ -1547,18 +1547,34 @@
     color: var(--color-text-maxcontrast);
     display: flex;
     gap: 8px;
+    min-width: 0;
+}
+
+.recent-transaction-date {
+    flex-shrink: 0;
 }
 
 .recent-transaction-category {
     display: inline-flex;
     align-items: center;
     gap: 4px;
+    min-width: 0;
 }
 
 .recent-transaction-category-dot {
     width: 6px;
     height: 6px;
     border-radius: 50%;
+    flex-shrink: 0;
+}
+
+/* A split names every category its parts went to (#360), which is more than a
+   tile this narrow can show -- so the names run to an ellipsis and the tooltip
+   carries the breakdown. */
+.recent-transaction-category-name {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
 }
 
 .recent-transaction-amount {
@@ -4240,6 +4256,47 @@ button.danger:hover {
 .split-cat-item {
     display: inline;
     white-space: nowrap;
+}
+
+/* Under a category filter, which part of the split put this row in the list
+   (#359) — the rest of the parts recede rather than disappear. */
+.split-cat-item.is-match {
+    color: var(--color-main-text);
+    font-weight: 600;
+}
+
+.category-badge.split-category:has(.split-cat-item.is-match) .split-cat-item:not(.is-match) {
+    color: var(--color-text-maxcontrast);
+}
+
+/* A row showing its share of a split states the whole transaction underneath,
+   in the same secondary treatment the description column uses (#359). Applies
+   to the transactions table and the account register alike. */
+.amount-column .amount-whole {
+    display: block;
+    font-size: 11px;
+    font-weight: normal;
+    color: var(--color-text-maxcontrast);
+}
+
+/* The account register lists a split's parts where an ordinary row names its
+   category. */
+.category-name.split-category {
+    font-size: 11px;
+    line-height: 1.4;
+    white-space: normal;
+}
+
+/* Category Details names the whole transaction under a listed split share. */
+.transaction-split-whole {
+    display: block;
+    font-size: 11px;
+    color: var(--color-text-maxcontrast);
+}
+
+/* The share is set by the split, not by this cell, so it isn't editable. */
+.transactions-table.enhanced .amount-column.split-portion {
+    cursor: default;
 }
 
 .transactions-table.enhanced .transaction-description {
@@ -12268,17 +12325,6 @@ button.danger:hover {
     height: 12px;
 }
 
-.split-indicator {
-    display: inline-flex;
-    align-items: center;
-    padding: 2px 6px;
-    background: rgba(245, 127, 23, 0.12);
-    border-radius: 4px;
-    font-size: 11px;
-    color: #f57f17;
-    font-weight: 500;
-}
-
 /* Match button in actions column */
 .match-btn {
     background: none;
@@ -20073,4 +20119,59 @@ input.flatpickr-input[type="hidden"] + .flatpickr-input {
     margin: 0 0 8px;
     opacity: 0.8;
     font-size: 0.9em;
+}
+
+/* Shown when Nextcloud has newer app files than the version it last upgraded
+   to, which means the migrations that came with them never ran (#333). Spans
+   the whole app because every screen is affected, and it is not dismissible:
+   the next save may fail, and hiding that helps nobody. */
+/* Nextcloud core makes #app-content-wrapper a nowrap flex ROW (server.css),
+   which is invisible day to day because only one .view is displayed at a
+   time — but a second child gets squeezed into a column beside it. Let the
+   wrapper wrap so the banner can take the full first row and the active view
+   the next. With a single child (every normal page load) this changes
+   nothing. */
+#app-content #app-content-wrapper {
+    flex-wrap: wrap;
+}
+
+.budget-schema-warning {
+    flex: 0 0 100%;
+    box-sizing: border-box;
+    display: flex;
+    gap: 12px;
+    align-items: flex-start;
+    margin: 12px;
+    padding: 14px 16px;
+    border: 2px solid var(--color-warning, #c98b00);
+    border-radius: var(--border-radius-large, 12px);
+    /* A tint of the warning color, matching the app's other warning fills —
+       --color-warning-hover itself is an opaque theme color, so using it as a
+       background buries the text (near-white on light orange in dark mode). */
+    background: rgba(var(--color-warning-rgb, 201, 139, 0), 0.1);
+    color: var(--color-main-text);
+}
+
+.budget-schema-warning svg {
+    flex-shrink: 0;
+    color: var(--color-warning, #c98b00);
+}
+
+.budget-schema-warning-text {
+    min-width: 0;
+}
+
+.budget-schema-warning-text p {
+    margin: 4px 0 0;
+}
+
+.budget-schema-warning code {
+    display: inline-block;
+    margin-top: 6px;
+    padding: 4px 8px;
+    border-radius: var(--border-radius, 6px);
+    background: var(--color-background-dark, rgba(0, 0, 0, 0.2));
+    font-family: monospace;
+    user-select: all;
+    word-break: break-all;
 }

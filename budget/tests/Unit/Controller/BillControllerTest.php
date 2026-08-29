@@ -287,6 +287,53 @@ class BillControllerTest extends TestCase {
 		$this->assertStringContainsString('same account', $response->getData()['error']);
 	}
 
+	/**
+	 * The controller duplicates the common validations (auto-pay, transfer) and
+	 * returns their messages directly, but validation that lives only in the
+	 * service -- the dynamic amount-type rules -- reaches the generic catch and
+	 * loses its message, leaving the user with "Failed to create bill" and no
+	 * way to tell what was wrong (#362).
+	 */
+	public function testCreateSurfacesServiceValidationMessage(): void {
+		$this->service->method('create')->willThrowException(
+			new \InvalidArgumentException('This amount type requires a transfer with a destination account')
+		);
+		$this->mockInput(json_encode([
+			'name' => 'Card payment',
+			'amount' => 100.00,
+			'amountType' => 'statement',
+		]));
+
+		$response = $this->controller->create();
+
+		$this->assertSame(Http::STATUS_BAD_REQUEST, $response->getStatus());
+		$this->assertStringContainsString('destination account', $response->getData()['error']);
+	}
+
+	public function testCreateStillHidesUnexpectedFailures(): void {
+		$this->service->method('create')->willThrowException(
+			new \RuntimeException('SQLSTATE[HY000]: near "budget_bills": syntax error')
+		);
+		$this->mockInput(json_encode(['name' => 'Netflix', 'amount' => 15.99]));
+
+		$response = $this->controller->create();
+
+		$this->assertSame(Http::STATUS_BAD_REQUEST, $response->getStatus());
+		$this->assertSame('Failed to create bill', $response->getData()['error']);
+	}
+
+	public function testUpdateSurfacesServiceValidationMessage(): void {
+		$this->service->method('update')->willThrowException(
+			new \InvalidArgumentException('This amount type is only available for transfers to a credit card')
+		);
+		$this->mockInput(json_encode(['amountType' => 'statement']));
+
+		$response = $this->controller->update(1);
+
+		$this->assertSame(Http::STATUS_BAD_REQUEST, $response->getStatus());
+		$this->assertStringContainsString('credit card', $response->getData()['error']);
+	}
+
 	public function testCreateInvalidName(): void {
 		$vs = $this->createMock(ValidationService::class);
 		$vs->method('validateName')->willReturn(['valid' => false, 'error' => 'Name required']);
@@ -1078,6 +1125,90 @@ class BillControllerTest extends TestCase {
 		$response = $this->controller->markPaid(1, '2026-03-01');
 
 		$this->assertSame(Http::STATUS_OK, $response->getStatus());
+	}
+
+	// ── markUnpaid (#365) ───────────────────────────────────────────
+
+	public function testMarkUnpaidReturnsRestoredBill(): void {
+		$bill = $this->createMock(Bill::class);
+		$this->service->expects($this->once())
+			->method('markUnpaid')
+			->with(1, 'user1')
+			->willReturn($bill);
+
+		$response = $this->controller->markUnpaid(1);
+
+		$this->assertSame(Http::STATUS_OK, $response->getStatus());
+	}
+
+	public function testMarkUnpaidSurfacesMissingSnapshotMessage(): void {
+		$this->service->method('markUnpaid')->willThrowException(
+			new \InvalidArgumentException('This bill has no recorded payment to undo')
+		);
+
+		$response = $this->controller->markUnpaid(1);
+
+		$this->assertSame(Http::STATUS_BAD_REQUEST, $response->getStatus());
+		$this->assertSame('This bill has no recorded payment to undo', $response->getData()['error']);
+	}
+
+	public function testMarkUnpaidHidesUnexpectedFailures(): void {
+		$this->service->method('markUnpaid')->willThrowException(
+			new \RuntimeException('SQLSTATE[HY000]: disk I/O error')
+		);
+
+		$response = $this->controller->markUnpaid(1);
+
+		$this->assertSame(Http::STATUS_BAD_REQUEST, $response->getStatus());
+		$this->assertSame('Failed to mark bill as unpaid', $response->getData()['error']);
+	}
+
+	// ── undoPaid (#365: falls back to the stored snapshot) ──────────
+
+	public function testUndoPaidUsesClientPayloadWhenPresent(): void {
+		$this->mockInput(json_encode([
+			'previousState' => ['nextDueDate' => '2026-08-15', 'isActive' => true],
+			'createdTransactionIds' => [55],
+			'hadScheduledTransaction' => true,
+		]));
+		$bill = $this->createMock(Bill::class);
+		$this->service->expects($this->once())
+			->method('undoPaid')
+			->with(1, 'user1', ['nextDueDate' => '2026-08-15', 'isActive' => true], [55], true)
+			->willReturn($bill);
+		$this->service->expects($this->never())->method('markUnpaid');
+
+		$response = $this->controller->undoPaid(1);
+
+		$this->assertSame(Http::STATUS_OK, $response->getStatus());
+	}
+
+	public function testUndoPaidFallsBackToStoredSnapshot(): void {
+		// A reload lost the in-memory undo data — the persisted snapshot
+		// takes over instead of a "Missing previous state" dead end.
+		$this->mockInput(json_encode([]));
+		$bill = $this->createMock(Bill::class);
+		$this->service->expects($this->once())
+			->method('markUnpaid')
+			->with(1, 'user1')
+			->willReturn($bill);
+		$this->service->expects($this->never())->method('undoPaid');
+
+		$response = $this->controller->undoPaid(1);
+
+		$this->assertSame(Http::STATUS_OK, $response->getStatus());
+	}
+
+	public function testUndoPaidWithoutPayloadOrSnapshotSurfacesMessage(): void {
+		$this->mockInput(json_encode([]));
+		$this->service->method('markUnpaid')->willThrowException(
+			new \InvalidArgumentException('This bill has no recorded payment to undo')
+		);
+
+		$response = $this->controller->undoPaid(1);
+
+		$this->assertSame(Http::STATUS_BAD_REQUEST, $response->getStatus());
+		$this->assertSame('This bill has no recorded payment to undo', $response->getData()['error']);
 	}
 
 	// ── upcoming ────────────────────────────────────────────────────

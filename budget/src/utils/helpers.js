@@ -59,10 +59,74 @@ export async function downloadTransactionsCsv(params, filename) {
     URL.revokeObjectURL(url);
 }
 
+/**
+ * ISO weekday (1=Monday … 7=Sunday) of a Y-m-d date string, parsed as a plain
+ * calendar date so no timezone can shift it. Mirrors PHP's format('N'), which
+ * is what the server-side anchor maths uses (#363, #364).
+ *
+ * @param {string} dateStr - Date in Y-m-d form
+ * @returns {number} 1-7, Monday first
+ */
+export function isoWeekday(dateStr) {
+    const [y, m, d] = String(dateStr).split('-').map(Number);
+    const day = new Date(y, m - 1, d).getDay(); // 0 = Sunday
+    return day === 0 ? 7 : day;
+}
+
 /** Account types whose balance is stored negative (amount owed). */
 export const LIABILITY_ACCOUNT_TYPES = ['credit_card', 'loan', 'mortgage', 'line_of_credit'];
 
 /** Mirrors AccountType::isLiability() on the PHP side. */
 export function isLiabilityType(type) {
     return LIABILITY_ACCOUNT_TYPES.includes(type);
+}
+
+/**
+ * Whether a listed transaction is standing in for a share of itself.
+ *
+ * Filtering the list by a category also matches split transactions through
+ * their parts, and the server marks such a row with the part that matched
+ * (#359). A share of 0.00 is a real value, so this is a presence check, never
+ * a truthiness one.
+ *
+ * @param {Object} tx - Transaction row as the API returns it
+ * @returns {boolean}
+ */
+export function hasSplitPortion(tx) {
+    return tx?.matchedSplitAmount !== undefined && tx?.matchedSplitAmount !== null;
+}
+
+/**
+ * The magnitude a row should display and be totalled at: the share belonging
+ * to the filtered category where there is one, otherwise the transaction's own
+ * amount.
+ *
+ * @param {Object} tx - Transaction row as the API returns it
+ * @returns {number}
+ */
+export function transactionDisplayAmount(tx) {
+    return hasSplitPortion(tx) ? tx.matchedSplitAmount : (tx?.amount ?? 0);
+}
+
+/**
+ * Build the message to show for a failed API response.
+ *
+ * The server's error handler attaches a sanitised driver error as `detail` when
+ * the failure came from the database, so that a missing column or a constraint
+ * violation is diagnosable without reading nextcloud.log. Showing only `error`
+ * throws that away and leaves the user with a generic string (#362).
+ *
+ * @param {object|null|undefined} body - The parsed JSON error body
+ * @param {string} fallback - Used when the server sent no message of its own
+ * @returns {string}
+ */
+export function serverErrorMessage(body, fallback) {
+    const message = body?.error || fallback;
+    const detail = typeof body?.detail === 'string' ? body.detail.trim() : '';
+    // A missing column or table means the app's update never finished, and the
+    // server sends the command that finishes it. That is the only part of this
+    // the reader can act on, so it goes last and unbracketed (#333).
+    const hint = typeof body?.hint === 'string' ? body.hint.trim() : '';
+    const withDetail = detail ? `${message} (${detail})` : message;
+    return hint ? `${withDetail} — ${hint}` : withDetail;
 }

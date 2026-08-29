@@ -284,6 +284,18 @@ style('budget', 'budget-app');
 
 <div id="app-content" class="app-content">
     <div id="app-content-wrapper">
+<?php if (!empty($_['schemaWarning'])) { ?>
+<div class="budget-schema-warning" role="alert">
+    <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 2L1 21h22L12 2zm0 3.83L19.53 19H4.47L12 5.83zM11 10v4h2v-4h-2zm0 6v2h2v-2h-2z"/></svg>
+    <div class="budget-schema-warning-text">
+        <strong><?php p($l->t("This app's update was never finished")); ?></strong>
+        <p><?php p($_['schemaWarning']['message']); ?></p>
+        <p><?php p($l->t('An administrator can finish it by running:')); ?></p>
+        <code><?php p($_['schemaWarning']['command']); ?></code>
+    </div>
+</div>
+<?php } ?>
+
         <!-- Dashboard View -->
         <div id="dashboard-view" class="view active">
             <div class="dashboard-header">
@@ -572,11 +584,6 @@ style('budget', 'budget-app');
                             <div class="card-header-controls">
                                 <select id="spending-account-select" class="card-select">
                                     <option value=""><?php p($l->t('All Accounts')); ?></option>
-                                </select>
-                                <select id="spending-period-select" class="card-select">
-                                    <option value="month"><?php p($l->t('This Month')); ?></option>
-                                    <option value="3months"><?php p($l->t('Last 3 Months')); ?></option>
-                                    <option value="year"><?php p($l->t('This Year')); ?></option>
                                 </select>
                             </div>
                         </div>
@@ -920,6 +927,9 @@ style('budget', 'budget-app');
                         <div class="chart-container chart-container-large">
                             <canvas id="cash-flow-forecast-chart"></canvas>
                         </div>
+                        <div id="cash-flow-forecast-empty" class="chart-empty-state" style="display: none;">
+                            <?php p($l->t('Not enough history yet to forecast')); ?>
+                        </div>
                     </div>
 
                     <div id="yoy-comparison-card" class="dashboard-card dashboard-card-large dashboard-tile-l" data-widget-id="yoyComparison" data-widget-category="widget" style="display: none;">
@@ -928,6 +938,9 @@ style('budget', 'budget-app');
                         </div>
                         <div class="chart-container chart-container-large">
                             <canvas id="yoy-comparison-chart"></canvas>
+                        </div>
+                        <div id="yoy-comparison-empty" class="chart-empty-state" style="display: none;">
+                            <?php p($l->t('No yearly data to compare yet')); ?>
                         </div>
                     </div>
 
@@ -6391,6 +6404,12 @@ style('budget', 'budget-app');
                 <label for="income-expected-day"><?php p($l->t('Expected Day')); ?></label>
                 <input type="number" id="income-expected-day" min="1" max="31" aria-describedby="income-expected-day-help" placeholder="1-31">
                 <small id="income-expected-day-help" class="form-text"><?php p($l->t('Day of the month when income is expected')); ?></small>
+            </div>
+
+            <div class="form-group" id="income-start-date-group" style="display: none;">
+                <label for="income-start-date"><?php p($l->t('First payment date')); ?></label>
+                <input type="date" id="income-start-date" aria-describedby="income-start-date-help">
+                <small id="income-start-date-help" class="form-text"><?php p($l->t('Payments repeat from this date (optional)')); ?></small>
             </div>
 
             <div class="form-group" id="expected-month-group" style="display: none;">

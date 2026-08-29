@@ -47,6 +47,85 @@ class TransactionCsvExporterTest extends TestCase {
         return $csv;
     }
 
+    // ===== split transactions =====
+
+    /**
+     * A split carries no category of its own, so an export with no category
+     * filter wrote an empty Category cell for it -- the one column that says
+     * what the money was for, blank on exactly the transactions someone took
+     * the trouble to itemise (#360).
+     */
+    public function testASplitNamesItsCategoriesRatherThanLeavingTheCellEmpty(): void {
+        $row = $this->exporter->dataRow($this->transaction([
+            'categoryName' => null,
+            'isSplit' => true,
+            'splitCategories' => [
+                ['categoryId' => 2, 'categoryName' => 'Groceries', 'amount' => 12.40],
+                ['categoryId' => 9, 'categoryName' => 'Household', 'amount' => 70.00],
+            ],
+        ]));
+
+        $this->assertSame('Groceries / Household', $row[3]);
+    }
+
+    public function testASplitNamesACategoryOnceWhenTwoPartsShareIt(): void {
+        $row = $this->exporter->dataRow($this->transaction([
+            'categoryName' => null,
+            'isSplit' => true,
+            'splitCategories' => [
+                ['categoryId' => 2, 'categoryName' => 'Groceries', 'amount' => 12.40],
+                ['categoryId' => 2, 'categoryName' => 'Groceries', 'amount' => 5.00],
+                ['categoryId' => 9, 'categoryName' => 'Household', 'amount' => 65.00],
+            ],
+        ]));
+
+        $this->assertSame('Groceries / Household', $row[3]);
+    }
+
+    /** Under a category filter the row still reports the matched share (#359). */
+    public function testAFilteredShareStillReportsTheMatchedCategory(): void {
+        $row = $this->exporter->dataRow($this->transaction([
+            'categoryName' => null,
+            'isSplit' => true,
+            'matchedSplitAmount' => 12.40,
+            'matchedSplitCategoryName' => 'Groceries',
+            'splitCategories' => [
+                ['categoryId' => 2, 'categoryName' => 'Groceries', 'amount' => 12.40],
+                ['categoryId' => 9, 'categoryName' => 'Household', 'amount' => 70.00],
+            ],
+        ]));
+
+        $this->assertSame('Groceries', $row[3]);
+    }
+
+    /**
+     * matchedSplitCategoryName resolves to '' when the matched category was
+     * since deleted. The row is still a share (matchedSplitAmount is set), so
+     * it must not fall through to the "list every part" fallback -- that
+     * would mislabel the share with categories it never actually matched
+     * (#360).
+     */
+    public function testAShareWithADeletedCategoryStaysBlankRatherThanListingAllParts(): void {
+        $row = $this->exporter->dataRow($this->transaction([
+            'categoryName' => null,
+            'isSplit' => true,
+            'matchedSplitAmount' => 12.40,
+            'matchedSplitCategoryName' => '',
+            'splitCategories' => [
+                ['categoryId' => 2, 'categoryName' => 'Groceries', 'amount' => 12.40],
+                ['categoryId' => 9, 'categoryName' => 'Household', 'amount' => 70.00],
+            ],
+        ]));
+
+        $this->assertSame('', $row[3]);
+    }
+
+    public function testAnOrdinaryRowKeepsItsOwnCategory(): void {
+        $row = $this->exporter->dataRow($this->transaction(['categoryName' => 'Fuel']));
+
+        $this->assertSame('Fuel', $row[3]);
+    }
+
     // ===== signing =====
 
     public function testExpensesAreNegativeAndIncomeIsPositive(): void {
@@ -122,7 +201,69 @@ class TransactionCsvExporterTest extends TestCase {
         $this->assertSame('', $row[1]);
         $this->assertSame('', $row[3]);
         $this->assertSame('-5.00', $row[6]);
-        $this->assertCount(11, $row);
+        $this->assertSame('', $row[11]);
+        $this->assertCount(12, $row);
+    }
+
+    // ===== split shares (#359) =====
+
+    public function testSplitShareIsExportedInsteadOfTheWholeTransaction(): void {
+        // Filtering by category matches a split through its parts, so the row
+        // has to report the part that matched or the column no longer totals
+        // the category.
+        $row = $this->exporter->dataRow($this->transaction([
+            'type' => 'debit',
+            'amount' => 82.40,
+            'categoryName' => null,
+            'matchedSplitAmount' => 12.40,
+            'matchedSplitCategoryName' => 'Groceries',
+        ]));
+
+        $this->assertSame('Groceries', $row[3]);
+        $this->assertSame('-12.40', $row[6]);
+        $this->assertSame('-82.40', $row[11]);
+    }
+
+    public function testNegativeSplitPartKeepsItsSign(): void {
+        // A receipt's discount line is a negative part of an expense; abs() would
+        // book the saving as spending.
+        $row = $this->exporter->dataRow($this->transaction([
+            'type' => 'debit',
+            'amount' => 82.40,
+            'matchedSplitAmount' => -3.50,
+            'matchedSplitCategoryName' => 'Savings',
+        ]));
+
+        $this->assertSame('3.50', $row[6]);
+    }
+
+    public function testZeroSplitShareIsExportedRatherThanTreatedAsAbsent(): void {
+        $row = $this->exporter->dataRow($this->transaction([
+            'type' => 'debit',
+            'amount' => 82.40,
+            'matchedSplitAmount' => 0.0,
+            'matchedSplitCategoryName' => 'Groceries',
+        ]));
+
+        $this->assertSame('Groceries', $row[3]);
+        $this->assertSame('0.00', $row[6]);
+        $this->assertSame('-82.40', $row[11]);
+    }
+
+    public function testRowsWithoutASplitShareAreUnchanged(): void {
+        $row = $this->exporter->dataRow($this->transaction(['type' => 'debit', 'amount' => 57.68]));
+
+        $this->assertSame('Subscriptions', $row[3]);
+        $this->assertSame('-57.68', $row[6]);
+        $this->assertSame('', $row[11]);
+    }
+
+    public function testHeaderCarriesTheSplitColumnLast(): void {
+        // Trailing, so an existing spreadsheet template keeps its offsets.
+        $header = $this->exporter->headerRow();
+
+        $this->assertCount(12, $header);
+        $this->assertSame('Split of', $header[11]);
     }
 
     public function testWriteConsumesEveryBatch(): void {

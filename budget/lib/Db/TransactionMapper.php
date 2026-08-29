@@ -6,6 +6,7 @@ namespace OCA\Budget\Db;
 
 use OCP\AppFramework\Db\DoesNotExistException;
 use OCP\AppFramework\Db\QBMapper;
+use OCP\DB\QueryBuilder\ICompositeExpression;
 use OCP\DB\QueryBuilder\IQueryBuilder;
 use OCP\IDBConnection;
 
@@ -51,6 +52,22 @@ class TransactionMapper extends QBMapper {
         if (!$includeReportExcluded) {
             $this->excludeReportExcludedAccounts($qb);
         }
+    }
+
+    /**
+     * Match the parent transactions that own split rows.
+     *
+     * is_split post-dates its own default, so rows written before it hold NULL
+     * rather than 0/1 and an eq(true) test alone hides them — the same reason
+     * QueryFilterBuilder's uncategorised branch spells this out (#356). false
+     * stays excluded: a transaction explicitly marked unsplit must not have its
+     * leftover split rows counted on top of its own category.
+     */
+    private function splitParentPredicate(IQueryBuilder $qb, string $alias = 't'): ICompositeExpression {
+        return $qb->expr()->orX(
+            $qb->expr()->eq("{$alias}.is_split", $qb->createNamedParameter(true, IQueryBuilder::PARAM_BOOL)),
+            $qb->expr()->isNull("{$alias}.is_split")
+        );
     }
 
     /**
@@ -176,6 +193,36 @@ class TransactionMapper extends QBMapper {
             ->andWhere($qb->expr()->eq('type', $qb->createNamedParameter('credit')))
             ->andWhere($qb->expr()->isNotNull('linked_transaction_id'))
             ->andWhere($qb->expr()->isNotNull('category_id'));
+
+        return $this->findEntities($qb);
+    }
+
+    /**
+     * Split transactions that also carry a category of their own (#360).
+     *
+     * A split's categories belong on its parts and its own category_id must be
+     * NULL. The pre-#356 bulk edit, and every rule run until #360, wrote one
+     * anyway and left the parts in place — leaving a row that both claims a
+     * category and carries its own breakdown. Aggregates now count such a row
+     * once, through its parts, but the stale category is still there to be
+     * cleaned up, which is what RepairService uses this for.
+     *
+     * "Is a split" follows the same rule as everywhere else: the flag set, or
+     * unset on a row old enough to predate it — never a row explicitly marked
+     * unsplit, whose stray parts are not its own (#356).
+     *
+     * @return Transaction[]
+     */
+    public function findCategorisedSplitParents(string $userId): array {
+        $qb = $this->db->getQueryBuilder();
+        $qb->select('t.*')
+            ->from($this->getTableName(), 't')
+            ->innerJoin('t', 'budget_accounts', 'a', $qb->expr()->eq('t.account_id', 'a.id'))
+            ->where($qb->expr()->eq('a.user_id', $qb->createNamedParameter($userId)))
+            ->andWhere($qb->expr()->isNotNull('t.category_id'))
+            ->andWhere($this->splitParentPredicate($qb))
+            ->andWhere($this->hasSplitPartsExpr($qb, 't'))
+            ->orderBy('t.date', 'DESC');
 
         return $this->findEntities($qb);
     }
@@ -603,10 +650,36 @@ class TransactionMapper extends QBMapper {
     }
 
     /**
-     * Get aggregate summary (count + total) for a single category
+     * Get aggregate summary (count + total) for a single category.
+     *
+     * Split allocations count too. A split transaction carries no category of
+     * its own — its categories live on its budget_tx_splits rows — so without
+     * the second branch a category funded entirely by splits read as zero here
+     * while the budget and the reports showed the real figure (#359). The two
+     * branches are disjoint (a split parent's category_id is NULL), so nothing
+     * is counted twice, and each counts a transaction once however many of its
+     * parts land in the category.
+     *
      * @return array{count: int, total: float}
      */
     public function getCategorySummary(string $userId, int $categoryId, ?array $categoryIds = null): array {
+        // Use array of IDs (parent + children) if provided, otherwise single ID
+        $ids = $categoryIds ?? [$categoryId];
+
+        $direct = $this->getCategoryDirectSummary($userId, $ids);
+        $split = $this->getCategorySplitSummary($userId, $ids);
+
+        return [
+            'count' => $direct['count'] + $split['count'],
+            'total' => $direct['total'] + $split['total'],
+        ];
+    }
+
+    /**
+     * @param int[] $ids
+     * @return array{count: int, total: float}
+     */
+    private function getCategoryDirectSummary(string $userId, array $ids): array {
         $qb = $this->db->getQueryBuilder();
         $qb->selectAlias($qb->func()->count('t.id'), 'count')
             ->selectAlias($qb->createFunction(
@@ -615,10 +688,19 @@ class TransactionMapper extends QBMapper {
             ->from($this->getTableName(), 't')
             ->innerJoin('t', 'budget_accounts', 'a', $qb->expr()->eq('t.account_id', 'a.id'));
 
-        // Use array of IDs (parent + children) if provided, otherwise single ID
-        $ids = $categoryIds ?? [$categoryId];
         $qb->andWhere($qb->expr()->in('t.category_id', $qb->createNamedParameter($ids, IQueryBuilder::PARAM_INT_ARRAY)))
             ->andWhere($qb->expr()->eq('a.user_id', $qb->createNamedParameter($userId)));
+
+        // Leave a transaction whose parts speak for it to the companion query,
+        // so the two partition the transactions rather than overlapping. A
+        // properly split parent has category_id NULL and falls out here on its
+        // own, but one the pre-#356 bulk edit stamped a category onto kept its
+        // split rows, and nothing has ever repaired those — it was counted at
+        // its full amount AND part by part (#360).
+        $qb->andWhere($qb->expr()->orX(
+            $qb->expr()->eq('t.is_split', $qb->createNamedParameter(false, IQueryBuilder::PARAM_BOOL)),
+            'NOT ' . $this->hasSplitPartsExpr($qb, 't')
+        ));
 
         $this->excludeScheduledFuture($qb);
         $this->excludeReportExcludedAccounts($qb);
@@ -634,8 +716,47 @@ class TransactionMapper extends QBMapper {
     }
 
     /**
-     * Get monthly spending breakdown for a single category
-     * @return array<array{month: string, total: float, count: int}>
+     * The same summary drawn from split allocations. Companion to
+     * getCategoryDirectSummary — see getCategorySummary (#359).
+     *
+     * @param int[] $ids
+     * @return array{count: int, total: float}
+     */
+    private function getCategorySplitSummary(string $userId, array $ids): array {
+        $qb = $this->db->getQueryBuilder();
+        $qb->selectAlias($qb->createFunction('COUNT(DISTINCT t.id)'), 'count')
+            ->selectAlias($qb->createFunction(
+                "SUM(CASE WHEN t.type = 'debit' THEN s.amount ELSE -s.amount END)"
+            ), 'total')
+            ->from('budget_tx_splits', 's')
+            ->innerJoin('s', $this->getTableName(), 't', $qb->expr()->eq('s.transaction_id', 't.id'))
+            ->innerJoin('t', 'budget_accounts', 'a', $qb->expr()->eq('t.account_id', 'a.id'));
+
+        $qb->andWhere($qb->expr()->in('s.category_id', $qb->createNamedParameter($ids, IQueryBuilder::PARAM_INT_ARRAY)))
+            ->andWhere($qb->expr()->eq('a.user_id', $qb->createNamedParameter($userId)))
+            ->andWhere($this->splitParentPredicate($qb));
+
+        $this->excludeScheduledFuture($qb);
+        $this->excludeReportExcludedAccounts($qb);
+
+        $result = $qb->executeQuery();
+        $row = $result->fetch();
+        $result->closeCursor();
+
+        return [
+            'count' => (int)($row['count'] ?? 0),
+            'total' => (float)($row['total'] ?? 0),
+        ];
+    }
+
+    /**
+     * Get monthly spending breakdown for a single category.
+     *
+     * Split allocations are added month by month, for the reason spelled out on
+     * getCategorySummary: the categories of a split live on its parts, so a
+     * chart drawn from category_id alone leaves them out (#359).
+     *
+     * @return array<array{month: string, total: float, count: int, splitCount: int}>
      */
     public function getCategoryMonthlySpending(string $userId, int $categoryId, int $months = 6, ?array $categoryIds = null, ?string $startDate = null, ?string $endDate = null, ?int $accountId = null, string $categoryType = 'expense'): array {
         if (!$startDate) {
@@ -669,6 +790,17 @@ class TransactionMapper extends QBMapper {
             $qb->andWhere($qb->expr()->eq('t.account_id', $qb->createNamedParameter($accountId, IQueryBuilder::PARAM_INT)));
         }
 
+        // Leave a transaction whose parts speak for it to the companion query,
+        // so the two partition the transactions rather than overlapping. A
+        // properly split parent has category_id NULL and falls out here on its
+        // own, but one the pre-#356 bulk edit stamped a category onto kept its
+        // split rows, and nothing has ever repaired those — it was counted at
+        // its full amount AND part by part (#360).
+        $qb->andWhere($qb->expr()->orX(
+            $qb->expr()->eq('t.is_split', $qb->createNamedParameter(false, IQueryBuilder::PARAM_BOOL)),
+            'NOT ' . $this->hasSplitPartsExpr($qb, 't')
+        ));
+
         $this->excludeScheduledFuture($qb);
         $this->excludeReportExcludedAccounts($qb);
 
@@ -679,10 +811,220 @@ class TransactionMapper extends QBMapper {
         $data = $result->fetchAll();
         $result->closeCursor();
 
+        $direct = array_map(fn($row) => [
+            'month' => $row['month'],
+            'total' => (float)($row['total'] ?? 0),
+            'count' => (int)($row['count'] ?? 0),
+            'splitCount' => 0,
+        ], $data);
+
+        $split = $this->getCategorySplitMonthlySpending(
+            $userId, $ids, $startDate, $endDate, $accountId, $primaryType
+        );
+
+        return $this->mergeCategoryMonthlySeries($direct, $split);
+    }
+
+    /**
+     * The monthly series drawn from split allocations. Companion to
+     * getCategoryMonthlySpending (#359).
+     *
+     * @param int[] $ids
+     * @return array<array{month: string, total: float, count: int, splitCount: int}>
+     */
+    private function getCategorySplitMonthlySpending(
+        string $userId,
+        array $ids,
+        string $startDate,
+        string $endDate,
+        ?int $accountId,
+        string $primaryType
+    ): array {
+        $qb = $this->db->getQueryBuilder();
+        $qb->select($qb->createFunction($this->monthExpr() . ' as month'))
+            ->selectAlias($qb->createFunction(
+                "SUM(CASE WHEN t.type = '{$primaryType}' THEN s.amount ELSE -s.amount END)"
+            ), 'total')
+            ->selectAlias($qb->createFunction('COUNT(DISTINCT t.id)'), 'count')
+            ->from('budget_tx_splits', 's')
+            ->innerJoin('s', $this->getTableName(), 't', $qb->expr()->eq('s.transaction_id', 't.id'))
+            ->innerJoin('t', 'budget_accounts', 'a', $qb->expr()->eq('t.account_id', 'a.id'))
+            ->where($qb->expr()->in('s.category_id', $qb->createNamedParameter($ids, IQueryBuilder::PARAM_INT_ARRAY)))
+            ->andWhere($qb->expr()->eq('a.user_id', $qb->createNamedParameter($userId)))
+            ->andWhere($qb->expr()->gte('t.date', $qb->createNamedParameter($startDate)))
+            ->andWhere($qb->expr()->lte('t.date', $qb->createNamedParameter($endDate)))
+            ->andWhere($this->splitParentPredicate($qb));
+
+        if ($accountId !== null) {
+            $qb->andWhere($qb->expr()->eq('t.account_id', $qb->createNamedParameter($accountId, IQueryBuilder::PARAM_INT)));
+        }
+
+        $this->excludeScheduledFuture($qb);
+        $this->excludeReportExcludedAccounts($qb);
+
+        $qb->groupBy($qb->createFunction($this->monthExpr()));
+
+        $result = $qb->executeQuery();
+        $data = $result->fetchAll();
+        $result->closeCursor();
+
         return array_map(fn($row) => [
             'month' => $row['month'],
             'total' => (float)($row['total'] ?? 0),
             'count' => (int)($row['count'] ?? 0),
+            'splitCount' => (int)($row['count'] ?? 0),
+        ], $data);
+    }
+
+    /**
+     * Merge the direct and split monthly series by month, summing totals and
+     * counts and keeping the months in ascending order.
+     *
+     * @param array<array{month: string, total: float, count: int, splitCount: int}> $direct
+     * @param array<array{month: string, total: float, count: int, splitCount: int}> $split
+     * @return array<array{month: string, total: float, count: int, splitCount: int}>
+     */
+    private function mergeCategoryMonthlySeries(array $direct, array $split): array {
+        if (empty($split)) {
+            return $direct;
+        }
+
+        $byMonth = [];
+        foreach ([$direct, $split] as $series) {
+            foreach ($series as $row) {
+                $month = (string)$row['month'];
+                if (!isset($byMonth[$month])) {
+                    $byMonth[$month] = ['month' => $month, 'total' => 0.0, 'count' => 0, 'splitCount' => 0];
+                }
+                $byMonth[$month]['total'] += (float)$row['total'];
+                $byMonth[$month]['count'] += (int)$row['count'];
+                $byMonth[$month]['splitCount'] += (int)$row['splitCount'];
+            }
+        }
+
+        ksort($byMonth);
+
+        return array_values($byMonth);
+    }
+
+    /**
+     * The rows behind a category's figures, for the Category Details panel.
+     *
+     * Deliberately NOT findByCategory(): that one is also the category-delete
+     * guard, and teaching it about splits would make a category referenced by a
+     * split row impossible to delete — deleteWithReassign() clears
+     * budget_transactions.category_id and never touches budget_tx_splits, so the
+     * guard would keep refusing forever. Leave it alone.
+     *
+     * A split transaction appears once, carrying the share of it that belongs to
+     * the category ('amount') alongside the whole transaction
+     * ('transactionAmount'), so the panel can list what it counted (#359).
+     *
+     * @param int[] $categoryIds
+     * @return array<array<string, mixed>>
+     */
+    public function findCategoryTransactionRows(string $userId, array $categoryIds, int $limit = 5): array {
+        if (empty($categoryIds) || $limit < 1) {
+            return [];
+        }
+
+        $rows = array_merge(
+            $this->findCategoryDirectRows($userId, $categoryIds, $limit),
+            $this->findCategorySplitRows($userId, $categoryIds, $limit)
+        );
+
+        // Each branch is already its own top-$limit, so the global top-$limit is
+        // inside their union. Sort on the same keys both branches ordered by.
+        usort($rows, fn(array $a, array $b) => [$b['date'], $b['id']] <=> [$a['date'], $a['id']]);
+
+        return array_slice($rows, 0, $limit);
+    }
+
+    /**
+     * @param int[] $categoryIds
+     * @return array<array<string, mixed>>
+     */
+    private function findCategoryDirectRows(string $userId, array $categoryIds, int $limit): array {
+        $qb = $this->db->getQueryBuilder();
+        $qb->select('t.id', 't.date', 't.description', 't.vendor', 't.type', 't.amount', 't.account_id', 't.status', 't.category_id')
+            ->from($this->getTableName(), 't')
+            ->innerJoin('t', 'budget_accounts', 'a', $qb->expr()->eq('t.account_id', 'a.id'))
+            ->where($qb->expr()->in('t.category_id', $qb->createNamedParameter($categoryIds, IQueryBuilder::PARAM_INT_ARRAY)))
+            ->andWhere($qb->expr()->eq('a.user_id', $qb->createNamedParameter($userId)));
+
+        $this->excludeScheduledFuture($qb);
+        $this->excludeReportExcludedAccounts($qb);
+
+        // The id tiebreaker matters: without it, which of several same-day rows
+        // the panel showed was arbitrary and could change between renders.
+        $qb->orderBy('t.date', 'DESC')
+            ->addOrderBy('t.id', 'DESC')
+            ->setMaxResults($limit);
+
+        $result = $qb->executeQuery();
+        $data = $result->fetchAll();
+        $result->closeCursor();
+
+        return array_map(fn($row) => [
+            'id' => (int)$row['id'],
+            'date' => (string)$row['date'],
+            'description' => $row['description'] ?? '',
+            'vendor' => $row['vendor'] ?? null,
+            'type' => (string)$row['type'],
+            'amount' => (float)$row['amount'],
+            'transactionAmount' => (float)$row['amount'],
+            'accountId' => (int)$row['account_id'],
+            'status' => $row['status'] ?? null,
+            'categoryId' => isset($row['category_id']) ? (int)$row['category_id'] : null,
+            'isSplit' => false,
+            'splitPartCount' => 0,
+        ], $data);
+    }
+
+    /**
+     * @param int[] $categoryIds
+     * @return array<array<string, mixed>>
+     */
+    private function findCategorySplitRows(string $userId, array $categoryIds, int $limit): array {
+        $qb = $this->db->getQueryBuilder();
+        $qb->select('t.id', 't.date', 't.description', 't.vendor', 't.type', 't.amount', 't.account_id', 't.status')
+            ->selectAlias($qb->func()->sum('s.amount'), 'portion')
+            ->selectAlias($qb->func()->count('s.id'), 'part_count')
+            ->from('budget_tx_splits', 's')
+            ->innerJoin('s', $this->getTableName(), 't', $qb->expr()->eq('s.transaction_id', 't.id'))
+            ->innerJoin('t', 'budget_accounts', 'a', $qb->expr()->eq('t.account_id', 'a.id'))
+            ->where($qb->expr()->in('s.category_id', $qb->createNamedParameter($categoryIds, IQueryBuilder::PARAM_INT_ARRAY)))
+            ->andWhere($qb->expr()->eq('a.user_id', $qb->createNamedParameter($userId)))
+            ->andWhere($this->splitParentPredicate($qb));
+
+        $this->excludeScheduledFuture($qb);
+        $this->excludeReportExcludedAccounts($qb);
+
+        // Every selected column is grouped explicitly rather than leaning on the
+        // primary key's functional dependency, which PostgreSQL and MySQL's
+        // ONLY_FULL_GROUP_BY disagree about.
+        $qb->groupBy('t.id', 't.date', 't.description', 't.vendor', 't.type', 't.amount', 't.account_id', 't.status')
+            ->orderBy('t.date', 'DESC')
+            ->addOrderBy('t.id', 'DESC')
+            ->setMaxResults($limit);
+
+        $result = $qb->executeQuery();
+        $data = $result->fetchAll();
+        $result->closeCursor();
+
+        return array_map(fn($row) => [
+            'id' => (int)$row['id'],
+            'date' => (string)$row['date'],
+            'description' => $row['description'] ?? '',
+            'vendor' => $row['vendor'] ?? null,
+            'type' => (string)$row['type'],
+            'amount' => (float)($row['portion'] ?? 0),
+            'transactionAmount' => (float)$row['amount'],
+            'accountId' => (int)$row['account_id'],
+            'status' => $row['status'] ?? null,
+            'categoryId' => null,
+            'isSplit' => true,
+            'splitPartCount' => (int)($row['part_count'] ?? 0),
         ], $data);
     }
 
@@ -700,6 +1042,14 @@ class TransactionMapper extends QBMapper {
         $this->applyUserScope($qb, $userId, $visibleAccountIds, true);
         $qb->andWhere($qb->expr()->isNotNull('t.category_id'));
 
+        // A transaction whose parts speak for it is counted by the companion
+        // query below, never here — the same partition the spending queries
+        // use, so a row carrying both a category and parts is counted once.
+        $qb->andWhere($qb->expr()->orX(
+            $qb->expr()->eq('t.is_split', $qb->createNamedParameter(false, IQueryBuilder::PARAM_BOOL)),
+            'NOT ' . $this->hasSplitPartsExpr($qb, 't')
+        ));
+
         $this->excludeScheduledFuture($qb);
 
         $qb->groupBy('t.category_id');
@@ -712,6 +1062,55 @@ class TransactionMapper extends QBMapper {
         foreach ($data as $row) {
             $counts[(int)$row['category_id']] = (int)$row['count'];
         }
+
+        foreach ($this->getCategorySplitTransactionCounts($userId, $visibleAccountIds) as $categoryId => $count) {
+            $counts[$categoryId] = ($counts[$categoryId] ?? 0) + $count;
+        }
+
+        return $counts;
+    }
+
+    /**
+     * How many transactions reach each category through a split part.
+     *
+     * Companion to getCategoryTransactionCounts — the badge on the Categories
+     * tree counted only a transaction's own category, so a category funded
+     * entirely by split receipts read 0 beside a Category Details panel that
+     * has listed those transactions since #359 (#360).
+     *
+     * COUNT(DISTINCT t.id) because a receipt with two parts in one category is
+     * one transaction in it, not two.
+     *
+     * @param int[]|null $visibleAccountIds
+     * @return array<int, int> categoryId => count
+     */
+    private function getCategorySplitTransactionCounts(string $userId, ?array $visibleAccountIds = null): array {
+        $qb = $this->db->getQueryBuilder();
+        $qb->select('s.category_id')
+            ->selectAlias($qb->createFunction('COUNT(DISTINCT t.id)'), 'count')
+            ->from('budget_tx_splits', 's')
+            ->innerJoin('s', $this->getTableName(), 't', $qb->expr()->eq('s.transaction_id', 't.id'))
+            ->innerJoin('t', 'budget_accounts', 'a', $qb->expr()->eq('t.account_id', 'a.id'));
+
+        // Matches the direct query: category management counts keep accounts
+        // flagged out of reports, because this is not a report aggregate (#286).
+        $this->applyUserScope($qb, $userId, $visibleAccountIds, true);
+        $qb->andWhere($qb->expr()->isNotNull('s.category_id'))
+            ->andWhere($this->splitParentPredicate($qb));
+
+        $this->excludeScheduledFuture($qb);
+
+        $qb->groupBy('s.category_id');
+
+        $result = $qb->executeQuery();
+        $rows = $result->fetchAll();
+        $result->closeCursor();
+
+        $counts = [];
+        foreach ($rows as $row) {
+            $counts[(int)$row['category_id']] = (int)$row['count'];
+        }
+
         return $counts;
     }
 
@@ -811,9 +1210,14 @@ class TransactionMapper extends QBMapper {
             ->andWhere($qb->expr()->isNull('t.category_id'))
             // A split parent has no category of its own by design, so it is
             // not "uncategorised" — its splits carry the categories (#356).
+            // A NULL-flag row (predating is_split) is a split parent too if it
+            // actually HAS parts; only a NULL-flag row without any parts is
+            // genuinely uncategorised, which is what the EXISTS check tells
+            // apart — listing the former for categorisation is how damaged
+            // rows (category + parts both set) get created (#360).
             ->andWhere($qb->expr()->orX(
                 $qb->expr()->eq('t.is_split', $qb->createNamedParameter(false, IQueryBuilder::PARAM_BOOL)),
-                $qb->expr()->isNull('t.is_split')
+                'NOT ' . $this->hasSplitPartsExpr($qb, 't')
             ))
             ->orderBy('t.date', 'DESC')
             ->setMaxResults($limit);
@@ -925,7 +1329,10 @@ class TransactionMapper extends QBMapper {
                 'createdAt' => $row['created_at'],
                 'updatedAt' => $row['updated_at'],
                 'linkedTransactionId' => $row['linked_transaction_id'] ? (int)$row['linked_transaction_id'] : null,
-                'isSplit' => (bool)($row['is_split'] ?? false),
+                // Tri-state: NULL predates the is_split column (#360) and must
+                // stay NULL here so attachSplitDetails() can tell "no parts
+                // came back" apart from "the export said this wasn't a split".
+                'isSplit' => isset($row['is_split']) ? (bool)$row['is_split'] : null,
                 'billId' => ($row['bill_id'] ?? null) ? (int)$row['bill_id'] : null,
                 'status' => $row['status'] ?? 'cleared',
                 'excludedFromForecast' => (bool)($row['excluded_from_forecast'] ?? false),
@@ -990,6 +1397,18 @@ class TransactionMapper extends QBMapper {
      */
     /**
      * @param int[]|null $visibleAccountIds If provided, scope by account IDs instead of userId
+     * @param bool $netOpposite When true, the opposite direction is netted off
+     *                          (the signed CASE getCategorySpendingBatch uses)
+     *                          instead of filtered out. The Budget page's Spent
+     *                          reads this query, and filtering by type meant a
+     *                          refund credit in an expense category never
+     *                          reduced the bar while Category Details on the
+     *                          same screen netted it (#361). The spending
+     *                          report/pie consumers stay gross by default.
+     *                          Netting widens membership: a category whose only
+     *                          activity is opposite-direction appears with a
+     *                          negative total, and 'count' counts BOTH
+     *                          directions, not just the primary one.
      */
     public function getSpendingSummary(
         string $userId,
@@ -1000,12 +1419,19 @@ class TransactionMapper extends QBMapper {
         bool $includeUntagged = true,
         bool $excludeTransfers = false,
         ?array $visibleAccountIds = null,
-        string $transactionType = 'debit'
+        string $transactionType = 'debit',
+        bool $netOpposite = false
     ): array {
         $qb = $this->db->getQueryBuilder();
-        $qb->select('c.id', 'c.name', 'c.color', 'c.icon')
-            ->selectAlias($qb->func()->sum('t.amount'), 'total')
-            ->selectAlias($qb->createFunction('COUNT(DISTINCT t.id)'), 'count')
+        $qb->select('c.id', 'c.name', 'c.color', 'c.icon');
+        if ($netOpposite) {
+            $qb->selectAlias($qb->createFunction(
+                $this->signedAmountSum($qb, $transactionType, 't.amount')
+            ), 'total');
+        } else {
+            $qb->selectAlias($qb->func()->sum('t.amount'), 'total');
+        }
+        $qb->selectAlias($qb->createFunction('COUNT(DISTINCT t.id)'), 'count')
             ->from($this->getTableName(), 't')
             ->innerJoin('t', 'budget_accounts', 'a', $qb->expr()->eq('t.account_id', 'a.id'))
             ->innerJoin('t', 'budget_categories', 'c', $qb->expr()->eq('t.category_id', 'c.id'));
@@ -1013,8 +1439,11 @@ class TransactionMapper extends QBMapper {
         $this->applyUserScope($qb, $userId, $visibleAccountIds, $accountId !== null);
 
         $qb->andWhere($qb->expr()->gte('t.date', $qb->createNamedParameter($startDate)))
-            ->andWhere($qb->expr()->lte('t.date', $qb->createNamedParameter($endDate)))
-            ->andWhere($qb->expr()->eq('t.type', $qb->createNamedParameter($transactionType)));
+            ->andWhere($qb->expr()->lte('t.date', $qb->createNamedParameter($endDate)));
+
+        if (!$netOpposite) {
+            $qb->andWhere($qb->expr()->eq('t.type', $qb->createNamedParameter($transactionType)));
+        }
 
         $this->excludeScheduledFuture($qb);
         $this->excludeReportExcludedCategories($qb, 'c', $userId);
@@ -1030,6 +1459,20 @@ class TransactionMapper extends QBMapper {
         // Apply tag filtering if requested
         $this->applyTagFilter($qb, $tagIds, $includeUntagged);
 
+        // Leave the transactions the split query below speaks for to it, so the
+        // two partition the transactions rather than overlapping. The join to
+        // budget_categories already drops a properly split parent, whose own
+        // category_id is NULL — but not one the pre-#356 bulk edit stamped a
+        // category onto while leaving its split rows intact, and nothing has
+        // ever repaired those. Such a row was reported at its full amount AND
+        // part by part, and counted twice in the transaction count with it
+        // (#360). A row explicitly marked unsplit keeps its own amount whatever
+        // split rows happen to reference it, matching QueryFilterBuilder (#356).
+        $qb->andWhere($qb->expr()->orX(
+            $qb->expr()->eq('t.is_split', $qb->createNamedParameter(false, IQueryBuilder::PARAM_BOOL)),
+            'NOT ' . $this->hasSplitPartsExpr($qb, 't')
+        ));
+
         $qb->groupBy('c.id', 'c.name', 'c.color', 'c.icon')
             ->orderBy('total', 'DESC');
 
@@ -1043,7 +1486,8 @@ class TransactionMapper extends QBMapper {
         // toward category spending/budgets like ordinary transactions (#297).
         $splitSummary = $this->getSplitSpendingSummary(
             $userId, $startDate, $endDate, $accountId, $tagIds,
-            $includeUntagged, $excludeTransfers, $visibleAccountIds, $transactionType
+            $includeUntagged, $excludeTransfers, $visibleAccountIds, $transactionType,
+            $netOpposite
         );
 
         return $this->mergeSpendingSummaries($summary, $splitSummary);
@@ -1063,12 +1507,20 @@ class TransactionMapper extends QBMapper {
         bool $includeUntagged,
         bool $excludeTransfers,
         ?array $visibleAccountIds,
-        string $transactionType
+        string $transactionType,
+        bool $netOpposite = false
     ): array {
         $qb = $this->db->getQueryBuilder();
-        $qb->select('c.id', 'c.name', 'c.color', 'c.icon')
-            ->selectAlias($qb->func()->sum('s.amount'), 'total')
-            ->selectAlias($qb->createFunction('COUNT(DISTINCT t.id)'), 'count')
+        $qb->select('c.id', 'c.name', 'c.color', 'c.icon');
+        if ($netOpposite) {
+            // The split's amount is signed by its parent's direction (#361)
+            $qb->selectAlias($qb->createFunction(
+                $this->signedAmountSum($qb, $transactionType, 's.amount')
+            ), 'total');
+        } else {
+            $qb->selectAlias($qb->func()->sum('s.amount'), 'total');
+        }
+        $qb->selectAlias($qb->createFunction('COUNT(DISTINCT t.id)'), 'count')
             ->from($this->getTableName(), 't')
             ->innerJoin('t', 'budget_accounts', 'a', $qb->expr()->eq('t.account_id', 'a.id'))
             ->innerJoin('t', 'budget_tx_splits', 's', $qb->expr()->eq('s.transaction_id', 't.id'))
@@ -1078,8 +1530,11 @@ class TransactionMapper extends QBMapper {
 
         $qb->andWhere($qb->expr()->gte('t.date', $qb->createNamedParameter($startDate)))
             ->andWhere($qb->expr()->lte('t.date', $qb->createNamedParameter($endDate)))
-            ->andWhere($qb->expr()->eq('t.type', $qb->createNamedParameter($transactionType)))
-            ->andWhere($qb->expr()->eq('t.is_split', $qb->createNamedParameter(true, IQueryBuilder::PARAM_BOOL)));
+            ->andWhere($this->splitParentPredicate($qb));
+
+        if (!$netOpposite) {
+            $qb->andWhere($qb->expr()->eq('t.type', $qb->createNamedParameter($transactionType)));
+        }
 
         $this->excludeScheduledFuture($qb);
         $this->excludeReportExcludedCategories($qb, 'c', $userId);
@@ -1509,7 +1964,37 @@ class TransactionMapper extends QBMapper {
      * @return array<int, float> categoryId => total spending
      */
     /**
-     * Get spending totals per category for a set of category IDs.
+     * Get NET spending per category for a set of category IDs.
+     *
+     * Net in the direction of $transactionType: money moving the other way is
+     * subtracted, so a refund reduces what a category has spent. A £216.90
+     * phone bill with £158.61 of credits back reports £58.29, which is what
+     * getCategorySummary() has always reported for the same category — the
+     * budget surfaces were the odd ones out, counting the gross figure and
+     * showing a category as over budget on money that had come back (#361).
+     *
+     * Counts money held directly on a transaction and money held on a split's
+     * parts, the same way getSpendingSummary() has since #297. Splitting a
+     * transaction nulls its own category_id and moves the categories onto
+     * budget_tx_splits, so the direct query below cannot match a split parent
+     * however it is written — the second query is the only way that money is
+     * seen. Without it every budget surface fed from here (the progress bars,
+     * the budget report and its exports, the spending-anomaly digest) read low
+     * while the spending charts, split-aware since v2.33.0, read the truth
+     * (#360).
+     *
+     * The two queries partition the transactions between them: the direct one
+     * takes those with no parts to speak for them, the companion takes those
+     * with parts. Relying on a split parent's category_id being NULL is not
+     * enough — the pre-#356 bulk edit ("filter by Uncategorized, select all,
+     * set a category") stamped a category onto split parents and left their
+     * split rows intact, and nothing has ever repaired those rows, so they are
+     * still in users' databases. Such a row satisfies both queries and would
+     * otherwise be counted at its full amount AND part by part.
+     *
+     * Callers must not add split allocations again on top of this. Note
+     * getCategorySpending() — the single-category method — is deliberately
+     * still direct-only, because BudgetAlertService adds splits to it itself.
      *
      * When $excludeDeductedTransfers is true, excludes ALL linked transfers
      * (which getTransferTotals() also fully deducts), since a transfer is never
@@ -1523,13 +2008,14 @@ class TransactionMapper extends QBMapper {
         $qb = $this->db->getQueryBuilder();
 
         $qb->select('t.category_id')
-            ->selectAlias($qb->func()->sum('t.amount'), 'total')
+            ->selectAlias($qb->createFunction(
+                $this->signedAmountSum($qb, $transactionType, 't.amount')
+            ), 'total')
             ->from($this->getTableName(), 't')
             ->innerJoin('t', 'budget_accounts', 'a', $qb->expr()->eq('t.account_id', 'a.id'))
             ->where($qb->expr()->in('t.category_id', $qb->createNamedParameter($categoryIds, IQueryBuilder::PARAM_INT_ARRAY)))
             ->andWhere($qb->expr()->gte('t.date', $qb->createNamedParameter($startDate)))
-            ->andWhere($qb->expr()->lte('t.date', $qb->createNamedParameter($endDate)))
-            ->andWhere($qb->expr()->eq('t.type', $qb->createNamedParameter($transactionType)));
+            ->andWhere($qb->expr()->lte('t.date', $qb->createNamedParameter($endDate)));
 
         if ($accountId !== null) {
             $qb->andWhere($qb->expr()->eq('t.account_id', $qb->createNamedParameter($accountId, IQueryBuilder::PARAM_INT)));
@@ -1546,6 +2032,17 @@ class TransactionMapper extends QBMapper {
 
         $this->excludeScheduledFuture($qb);
 
+        // Leave the transactions the companion query speaks for to it — see the
+        // docblock. This is the exact complement of that query's predicate, so
+        // no transaction falls in both and none falls in neither: a row
+        // explicitly marked unsplit keeps its own amount whatever split rows
+        // happen to reference it, which is the policy QueryFilterBuilder states
+        // for the same situation (#356).
+        $qb->andWhere($qb->expr()->orX(
+            $qb->expr()->eq('t.is_split', $qb->createNamedParameter(false, IQueryBuilder::PARAM_BOOL)),
+            'NOT ' . $this->hasSplitPartsExpr($qb, 't')
+        ));
+
         $qb->groupBy('t.category_id');
 
         $result = $qb->executeQuery();
@@ -1554,6 +2051,94 @@ class TransactionMapper extends QBMapper {
 
         $spending = [];
         foreach ($data as $row) {
+            $spending[(int)$row['category_id']] = (float)$row['total'];
+        }
+
+        foreach ($this->getSplitCategorySpendingBatch(
+            $categoryIds, $startDate, $endDate, $transactionType, $accountId, $excludeDeductedTransfers
+        ) as $categoryId => $total) {
+            $spending[$categoryId] = ($spending[$categoryId] ?? 0.0) + $total;
+        }
+
+        return $spending;
+    }
+
+    /**
+     * Signed sum netting the opposite direction: rows of $transactionType
+     * count positive, everything else negative. The single authority for the
+     * netting CASE — the Budget page, Category Details and the budget report
+     * must all agree on what "net spent" means (#360, #361). A COUNT beside
+     * it counts BOTH directions, since no type filter accompanies this.
+     */
+    private function signedAmountSum(IQueryBuilder $qb, string $transactionType, string $amountColumn): string {
+        $primaryType = $qb->createNamedParameter($transactionType);
+        return "SUM(CASE WHEN t.type = {$primaryType} THEN {$amountColumn} ELSE -{$amountColumn} END)";
+    }
+
+    /**
+     * Correlated EXISTS testing whether a transaction has any split rows.
+     *
+     * Deliberately not a join: this guards an aggregate that sums t.amount, and
+     * a join would repeat the row once per part. Identifiers stay unquoted, as
+     * in QueryFilterBuilder — none are reserved, and unquoted folds to the
+     * lowercase the table was created with on PostgreSQL.
+     */
+    private function hasSplitPartsExpr(IQueryBuilder $qb, string $alias): string {
+        return 'EXISTS (SELECT 1 FROM ' . $qb->getTableName('budget_tx_splits') . ' bsx'
+            . ' WHERE bsx.transaction_id = ' . $alias . '.id)';
+    }
+
+    /**
+     * Per-category totals from transaction splits, honouring the same filters
+     * as getCategorySpendingBatch (applied to the split's parent transaction).
+     * Companion to it — see #360, and getSplitSpendingSummary for the same
+     * shape against getSpendingSummary.
+     *
+     * @param int[] $categoryIds
+     * @return array<int, float> categoryId => total
+     */
+    private function getSplitCategorySpendingBatch(
+        array $categoryIds,
+        string $startDate,
+        string $endDate,
+        string $transactionType,
+        ?int $accountId,
+        bool $excludeDeductedTransfers
+    ): array {
+        $qb = $this->db->getQueryBuilder();
+
+        $qb->select('s.category_id')
+            ->selectAlias($qb->createFunction(
+                $this->signedAmountSum($qb, $transactionType, 's.amount')
+            ), 'total')
+            ->from($this->getTableName(), 't')
+            ->innerJoin('t', 'budget_accounts', 'a', $qb->expr()->eq('t.account_id', 'a.id'))
+            ->innerJoin('t', 'budget_tx_splits', 's', $qb->expr()->eq('s.transaction_id', 't.id'))
+            ->where($qb->expr()->in('s.category_id', $qb->createNamedParameter($categoryIds, IQueryBuilder::PARAM_INT_ARRAY)))
+            ->andWhere($qb->expr()->gte('t.date', $qb->createNamedParameter($startDate)))
+            ->andWhere($qb->expr()->lte('t.date', $qb->createNamedParameter($endDate)))
+            ->andWhere($this->splitParentPredicate($qb));
+
+        if ($accountId !== null) {
+            $qb->andWhere($qb->expr()->eq('t.account_id', $qb->createNamedParameter($accountId, IQueryBuilder::PARAM_INT)));
+        } else {
+            $this->excludeReportExcludedAccounts($qb);
+        }
+
+        if ($excludeDeductedTransfers) {
+            $qb->andWhere($qb->expr()->isNull('t.linked_transaction_id'));
+        }
+
+        $this->excludeScheduledFuture($qb);
+
+        $qb->groupBy('s.category_id');
+
+        $result = $qb->executeQuery();
+        $rows = $result->fetchAll();
+        $result->closeCursor();
+
+        $spending = [];
+        foreach ($rows as $row) {
             $spending[(int)$row['category_id']] = (float)$row['total'];
         }
 
@@ -1568,6 +2153,11 @@ class TransactionMapper extends QBMapper {
      * When $excludeDeductedTransfers is true, excludes ALL linked transfers
      * (which getTransferTotals() also fully deducts), since a transfer is never
      * income or expense (#262).
+     *
+     * Splitting nulls the parent's category_id, so money in an excluded
+     * category spent through a split part was never deducted here (#326, #360)
+     * -- getSplitCategoryTotalsByAccount() is the companion query that adds it
+     * back, on the same direct/split partition as getCategorySpendingBatch.
      *
      * @param int[] $categoryIds
      * @return array<int, array{income: float, expenses: float}> accountId => totals
@@ -1607,6 +2197,13 @@ class TransactionMapper extends QBMapper {
 
         $this->excludeScheduledFuture($qb);
 
+        // Leave the transactions the companion query speaks for to it -- see
+        // getCategorySpendingBatch's docblock for the same partition (#360).
+        $qb->andWhere($qb->expr()->orX(
+            $qb->expr()->eq('t.is_split', $qb->createNamedParameter(false, IQueryBuilder::PARAM_BOOL)),
+            'NOT ' . $this->hasSplitPartsExpr($qb, 't')
+        ));
+
         $qb->groupBy('t.account_id');
 
         $result = $qb->executeQuery();
@@ -1615,6 +2212,83 @@ class TransactionMapper extends QBMapper {
 
         $totals = [];
         foreach ($data as $row) {
+            $totals[(int)$row['account_id']] = [
+                'income' => (float)($row['income'] ?? 0),
+                'expenses' => (float)($row['expenses'] ?? 0),
+            ];
+        }
+
+        foreach ($this->getSplitCategoryTotalsByAccount(
+            $categoryIds, $startDate, $endDate, $accountId, $excludeDeductedTransfers
+        ) as $splitAccountId => $splitTotals) {
+            if (!isset($totals[$splitAccountId])) {
+                $totals[$splitAccountId] = ['income' => 0.0, 'expenses' => 0.0];
+            }
+            $totals[$splitAccountId]['income'] += $splitTotals['income'];
+            $totals[$splitAccountId]['expenses'] += $splitTotals['expenses'];
+        }
+
+        return $totals;
+    }
+
+    /**
+     * Per-account income/expense totals from transaction splits, honouring the
+     * same filters as getCategoryTotalsByAccount (applied to the split's parent
+     * transaction). Companion to it -- see #360, and getSplitCategorySpendingBatch
+     * for the same shape against getCategorySpendingBatch.
+     *
+     * Sums are gross per type (like the direct query's CASE WHEN), not netted --
+     * this feeds a deduction from totals that are themselves gross per type.
+     *
+     * @param int[] $categoryIds
+     * @return array<int, array{income: float, expenses: float}> accountId => totals
+     */
+    private function getSplitCategoryTotalsByAccount(
+        array $categoryIds,
+        string $startDate,
+        string $endDate,
+        ?int $accountId,
+        bool $excludeDeductedTransfers
+    ): array {
+        $qb = $this->db->getQueryBuilder();
+
+        $qb->select('t.account_id')
+            ->selectAlias(
+                $qb->createFunction('SUM(CASE WHEN t.type = \'credit\' THEN s.amount ELSE 0 END)'),
+                'income'
+            )
+            ->selectAlias(
+                $qb->createFunction('SUM(CASE WHEN t.type = \'debit\' THEN s.amount ELSE 0 END)'),
+                'expenses'
+            )
+            ->from($this->getTableName(), 't')
+            ->innerJoin('t', 'budget_accounts', 'a', $qb->expr()->eq('t.account_id', 'a.id'))
+            ->innerJoin('t', 'budget_tx_splits', 's', $qb->expr()->eq('s.transaction_id', 't.id'))
+            ->where($qb->expr()->in('s.category_id', $qb->createNamedParameter($categoryIds, IQueryBuilder::PARAM_INT_ARRAY)))
+            ->andWhere($qb->expr()->gte('t.date', $qb->createNamedParameter($startDate)))
+            ->andWhere($qb->expr()->lte('t.date', $qb->createNamedParameter($endDate)))
+            ->andWhere($this->splitParentPredicate($qb));
+
+        if ($accountId !== null) {
+            $qb->andWhere($qb->expr()->eq('t.account_id', $qb->createNamedParameter($accountId, IQueryBuilder::PARAM_INT)));
+        } else {
+            $this->excludeReportExcludedAccounts($qb);
+        }
+
+        if ($excludeDeductedTransfers) {
+            $qb->andWhere($qb->expr()->isNull('t.linked_transaction_id'));
+        }
+
+        $this->excludeScheduledFuture($qb);
+
+        $qb->groupBy('t.account_id');
+
+        $result = $qb->executeQuery();
+        $rows = $result->fetchAll();
+        $result->closeCursor();
+
+        $totals = [];
+        foreach ($rows as $row) {
             $totals[(int)$row['account_id']] = [
                 'income' => (float)($row['income'] ?? 0),
                 'expenses' => (float)($row['expenses'] ?? 0),
@@ -2556,9 +3230,19 @@ class TransactionMapper extends QBMapper {
 
     /**
      * Get spending for a single category within a date range for a user.
-     * Only counts non-split debit transactions.
+     *
+     * Direct-only: split parents are left to the caller's own split-total
+     * query, the same partition getCategorySpendingBatch() applies. A row
+     * whose is_split predates the column (NULL) is only "direct" when it has
+     * no parts — one with parts is a split parent and belongs solely to the
+     * split query, or its full amount would be counted again on top of its
+     * own allocations (#360).
+     *
+     * Gross, not net — the caller nets it, because BudgetAlertService has to
+     * combine this with the split allocations it fetches separately and can
+     * only subtract once it has both (#361).
      */
-    public function getCategorySpending(string $userId, int $categoryId, string $startDate, string $endDate, ?int $accountId = null, ?array $visibleAccountIds = null): float {
+    public function getCategorySpending(string $userId, int $categoryId, string $startDate, string $endDate, ?int $accountId = null, ?array $visibleAccountIds = null, string $transactionType = 'debit'): float {
         $qb = $this->db->getQueryBuilder();
 
         $qb->selectAlias($qb->func()->sum('t.amount'), 'total')
@@ -2567,10 +3251,10 @@ class TransactionMapper extends QBMapper {
             ->where($qb->expr()->eq('t.category_id', $qb->createNamedParameter($categoryId, IQueryBuilder::PARAM_INT)))
             ->andWhere($qb->expr()->gte('t.date', $qb->createNamedParameter($startDate)))
             ->andWhere($qb->expr()->lte('t.date', $qb->createNamedParameter($endDate)))
-            ->andWhere($qb->expr()->eq('t.type', $qb->createNamedParameter('debit')))
+            ->andWhere($qb->expr()->eq('t.type', $qb->createNamedParameter($transactionType)))
             ->andWhere($qb->expr()->orX(
                 $qb->expr()->eq('t.is_split', $qb->createNamedParameter(false, IQueryBuilder::PARAM_BOOL)),
-                $qb->expr()->isNull('t.is_split')
+                'NOT ' . $this->hasSplitPartsExpr($qb, 't')
             ));
 
         // The account list REPLACES the owner predicate rather than narrowing
@@ -2613,9 +3297,14 @@ class TransactionMapper extends QBMapper {
             ->andWhere($qb->expr()->gte('t.date', $qb->createNamedParameter($startDate)))
             ->andWhere($qb->expr()->lte('t.date', $qb->createNamedParameter($endDate)))
             ->andWhere($qb->expr()->eq('t.type', $qb->createNamedParameter('debit')))
+            // Leave rows with split parts to the companion query (see the
+            // docblock on getCategorySpendingBatch) -- a NULL-flag row that
+            // HAS parts is a split parent regardless of the flag predating
+            // it, and counting it here too double-counts it against its own
+            // splits (#360).
             ->andWhere($qb->expr()->orX(
                 $qb->expr()->eq('t.is_split', $qb->createNamedParameter(false, IQueryBuilder::PARAM_BOOL)),
-                $qb->expr()->isNull('t.is_split')
+                'NOT ' . $this->hasSplitPartsExpr($qb, 't')
             ))
             ->groupBy('t.category_id')
             ->addGroupBy($qb->createFunction($bucketExpr));
@@ -2667,9 +3356,11 @@ class TransactionMapper extends QBMapper {
         $qb->andWhere($qb->expr()->isNotNull('t.category_id'))
             ->andWhere($qb->expr()->gte('t.date', $qb->createNamedParameter($startDate)))
             ->andWhere($qb->expr()->lte('t.date', $qb->createNamedParameter($endDate)))
+            // Same partition as getCategorySpendingByBucketBatch: a NULL-flag
+            // row with split parts belongs to the companion query only (#360).
             ->andWhere($qb->expr()->orX(
                 $qb->expr()->eq('t.is_split', $qb->createNamedParameter(false, IQueryBuilder::PARAM_BOOL)),
-                $qb->expr()->isNull('t.is_split')
+                'NOT ' . $this->hasSplitPartsExpr($qb, 't')
             ))
             ->groupBy('t.category_id')
             ->addGroupBy($qb->createFunction($bucketExpr));
@@ -2692,7 +3383,7 @@ class TransactionMapper extends QBMapper {
      *
      * @return int[]
      */
-    public function getSplitTransactionIds(string $userId, string $startDate, string $endDate, ?array $visibleAccountIds = null): array {
+    public function getSplitTransactionIds(string $userId, string $startDate, string $endDate, ?array $visibleAccountIds = null, string $transactionType = 'debit', ?int $accountId = null): array {
         $qb = $this->db->getQueryBuilder();
 
         $qb->select('t.id')
@@ -2700,8 +3391,15 @@ class TransactionMapper extends QBMapper {
             ->innerJoin('t', 'budget_accounts', 'a', $qb->expr()->eq('t.account_id', 'a.id'))
             ->where($qb->expr()->gte('t.date', $qb->createNamedParameter($startDate)))
             ->andWhere($qb->expr()->lte('t.date', $qb->createNamedParameter($endDate)))
-            ->andWhere($qb->expr()->eq('t.type', $qb->createNamedParameter('debit')))
-            ->andWhere($qb->expr()->eq('t.is_split', $qb->createNamedParameter(true, IQueryBuilder::PARAM_BOOL)));
+            ->andWhere($qb->expr()->eq('t.type', $qb->createNamedParameter($transactionType)))
+            ->andWhere($this->splitParentPredicate($qb));
+
+        // Honour a single-account scope where the caller has one, or a view
+        // filtered to one account would draw its split totals from all of
+        // them (#360).
+        if ($accountId !== null) {
+            $qb->andWhere($qb->expr()->eq('t.account_id', $qb->createNamedParameter($accountId, IQueryBuilder::PARAM_INT)));
+        }
 
         // Same visible-account scope as the rest of a budget surface, so a
         // split booked in a shared account is not silently dropped (#341).
@@ -3305,7 +4003,11 @@ class TransactionMapper extends QBMapper {
      * Find groups of suspected duplicate transactions.
      *
      * Duplicates are transactions on the same account with matching amount, type,
-     * and description within a configurable date window.
+     * and description within a configurable date window. Each candidate is
+     * compared to the FIRST row of its group, not the previous row added --
+     * comparing to the previous row let the window walk arbitrarily far, chaining
+     * a run of legitimate same-amount purchases a few days apart into one group
+     * spanning well beyond $dateWindowDays (#333).
      *
      * @param string $userId User ID
      * @param int $dateWindowDays Number of days within which matching transactions are considered duplicates
@@ -3358,9 +4060,13 @@ class TransactionMapper extends QBMapper {
                 && $tx['description'] === $prev['description'];
 
             if ($sameKey) {
-                // Check if this transaction's date is within the window of any transaction in the group
-                $lastInGroup = end($currentGroup);
-                $daysDiff = abs((strtotime($tx['date']) - strtotime($lastInGroup['date'])) / 86400);
+                // Anchored to the FIRST row of the group, not the last one added:
+                // chaining off the last row let a string of legitimate same-amount
+                // purchases a few days apart (e.g. a recurring coffee order) walk
+                // end-to-end into one long "duplicate" group spanning far more than
+                // $dateWindowDays, with users told to go delete rows that weren't
+                // duplicates at all (#333).
+                $daysDiff = abs((strtotime($tx['date']) - strtotime($prev['date'])) / 86400);
 
                 if ($daysDiff <= $dateWindowDays) {
                     $currentGroup[] = $tx;
@@ -3394,6 +4100,9 @@ class TransactionMapper extends QBMapper {
                     'amount' => (float) $tx['amount'],
                     'type' => $tx['type'],
                     'categoryName' => $tx['category_name'] ?? null,
+                    // A split has no category of its own, so the dialog showed
+                    // a dash where a categorised receipt belonged (#360).
+                    'isSplit' => (bool) ($tx['is_split'] ?? false),
                     'status' => $tx['status'] ?? 'cleared',
                     'billId' => isset($tx['bill_id']) ? (int) $tx['bill_id'] : null,
                 ];

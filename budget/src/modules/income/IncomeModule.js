@@ -5,6 +5,8 @@ import { translate as t, translatePlural as n } from '@nextcloud/l10n';
 import * as formatters from '../../utils/formatters.js';
 import * as dom from '../../utils/dom.js';
 import { showSuccess, showError, showWarning, showInfo } from '../../utils/notifications.js';
+import { setDateValue, clearDateValue } from '../../utils/datepicker.js';
+import { serverErrorMessage, isoWeekday } from '../../utils/helpers.js';
 
 export default class IncomeModule {
     constructor(app) {
@@ -285,6 +287,12 @@ export default class IncomeModule {
             frequencySelect.addEventListener('change', () => this.updateIncomeFormFields());
         }
 
+        // Choosing a first payment date derives and locks the weekday (#363)
+        const incomeStartDate = document.getElementById('income-start-date');
+        if (incomeStartDate) {
+            incomeStartDate.addEventListener('change', () => this.updateIncomeFormFields());
+        }
+
         // Filter tabs
         const incomeTabs = document.querySelectorAll('.income-tabs .tab-button');
         incomeTabs.forEach(tab => {
@@ -344,6 +352,7 @@ export default class IncomeModule {
             document.getElementById('income-account').value = income.accountId || income.account_id || '';
             document.getElementById('income-auto-pattern').value = income.autoDetectPattern || income.auto_detect_pattern || '';
             document.getElementById('income-notes').value = income.notes || '';
+            setDateValue('income-start-date', income.startDate || income.start_date || '');
 
             // Set auto-create checkbox
             const autoCreateEnabled = income.autoCreateEnabled ?? income.auto_create_enabled ?? false;
@@ -355,6 +364,7 @@ export default class IncomeModule {
             document.getElementById('income-auto-create').checked = false;
             const incomeExcludeNewEl = document.getElementById('income-excluded-from-forecast');
             if (incomeExcludeNewEl) incomeExcludeNewEl.checked = false;
+            clearDateValue('income-start-date');
         }
 
         this.updateIncomeFormFields();
@@ -386,6 +396,14 @@ export default class IncomeModule {
             }
         }
 
+        // First payment date anchors weekly/biweekly schedules: occurrences
+        // repeat from it, fixing the weekday and the week parity (#363)
+        const startDateGroup = document.getElementById('income-start-date-group');
+        if (startDateGroup) {
+            startDateGroup.style.display =
+                (frequency === 'weekly' || frequency === 'biweekly') ? 'block' : 'none';
+        }
+
         // Hide day/month fields for one-time income
         if (isOneTime) {
             expectedDayGroup.style.display = 'none';
@@ -405,15 +423,30 @@ export default class IncomeModule {
         // Update expected day label based on frequency
         const expectedDayLabel = expectedDayGroup.querySelector('label');
         const expectedDayHelp = document.getElementById('income-expected-day-help');
+        const expectedDayInput = document.getElementById('income-expected-day');
 
         if (frequency === 'weekly' || frequency === 'biweekly') {
             expectedDayLabel.textContent = t('budget', 'Expected Day (1-7)');
             expectedDayHelp.textContent = t('budget', 'Day of the week (1=Monday, 7=Sunday)');
-            document.getElementById('income-expected-day').max = 7;
+            expectedDayInput.max = 7;
         } else {
             expectedDayLabel.textContent = t('budget', 'Expected Day');
             expectedDayHelp.textContent = t('budget', 'Day of the month when income is expected');
-            document.getElementById('income-expected-day').max = 31;
+            expectedDayInput.max = 31;
+        }
+
+        // With a first payment date set, the server anchors the schedule to
+        // it and ignores the weekday input entirely — mirror that here
+        // instead of letting the two contradict each other (#363 review)
+        const anchorValue = (frequency === 'weekly' || frequency === 'biweekly')
+            ? (document.getElementById('income-start-date')?.value || '')
+            : '';
+        if (anchorValue) {
+            expectedDayInput.value = String(isoWeekday(anchorValue));
+            expectedDayInput.disabled = true;
+            expectedDayHelp.textContent = t('budget', 'Follows the start date');
+        } else {
+            expectedDayInput.disabled = false;
         }
     }
 
@@ -444,12 +477,15 @@ export default class IncomeModule {
             const id = document.getElementById('income-id').value;
             const isNew = !id;
 
+            const frequency = document.getElementById('income-frequency').value;
+            const isAnchored = frequency === 'weekly' || frequency === 'biweekly';
+
             const data = {
                 name: document.getElementById('income-name').value.trim(),
                 description: document.getElementById('income-description')?.value.trim() || null,
                 amount: parseFloat(document.getElementById('income-amount').value) || 0,
                 source: document.getElementById('income-source').value.trim() || null,
-                frequency: document.getElementById('income-frequency').value,
+                frequency: frequency,
                 expectedDay: parseInt(document.getElementById('income-expected-day').value) || null,
                 expectedMonth: parseInt(document.getElementById('income-expected-month').value) || null,
                 categoryId: parseInt(document.getElementById('income-category').value) || null,
@@ -457,7 +493,10 @@ export default class IncomeModule {
                 autoDetectPattern: document.getElementById('income-auto-pattern').value.trim() || null,
                 notes: document.getElementById('income-notes').value.trim() || null,
                 autoCreateEnabled: document.getElementById('income-auto-create')?.checked || false,
-                excludedFromForecast: document.getElementById('income-excluded-from-forecast')?.checked || false
+                excludedFromForecast: document.getElementById('income-excluded-from-forecast')?.checked || false,
+                // The anchor only means something for weekly/biweekly; null
+                // clears any stale value when the frequency changed (#363)
+                startDate: isAnchored ? (document.getElementById('income-start-date')?.value || null) : null
             };
 
             const url = isNew
@@ -475,7 +514,7 @@ export default class IncomeModule {
 
             if (!response.ok) {
                 const error = await response.json();
-                throw new Error(error.error || `HTTP ${response.status}`);
+                throw new Error(serverErrorMessage(error, `HTTP ${response.status}`));
             }
 
             this.hideIncomeModal();

@@ -6,6 +6,7 @@ import * as dom from '../../utils/dom.js';
 import { showSuccess, showError, showWarning } from '../../utils/notifications.js';
 import { translate as t, translatePlural as n } from '@nextcloud/l10n';
 import Chart from 'chart.js/auto';
+import { serverErrorMessage } from '../../utils/helpers.js';
 
 export default class CategoriesModule {
     constructor(app) {
@@ -192,6 +193,11 @@ export default class CategoriesModule {
 
         if (deleteBtn) {
             deleteBtn.addEventListener('click', () => this.deleteSelectedCategory());
+        }
+
+        const viewAllBtn = document.getElementById('view-all-transactions-btn');
+        if (viewAllBtn) {
+            viewAllBtn.addEventListener('click', () => this.viewAllCategoryTransactions());
         }
 
         // Bulk action buttons
@@ -544,7 +550,7 @@ export default class CategoriesModule {
                 showSuccess(t('budget', 'Category reordered successfully'));
             } else {
                 const error = await response.json().catch(() => ({}));
-                throw new Error(error.error || t('budget', 'Failed to reorder category'));
+                throw new Error(serverErrorMessage(error, t('budget', 'Failed to reorder category')));
             }
 
         } catch (error) {
@@ -580,6 +586,9 @@ export default class CategoriesModule {
 
         // Store current category for refresh
         this._currentCategory = category;
+        // Dropped before the fetch, so a failure leaves View All falling back
+        // to this category rather than reusing the last one's subtree (#359).
+        this._detailScope = null;
 
         // Read-shared categories show tag sets read-only; write-shared and own
         // categories can edit them (#328).
@@ -595,6 +604,9 @@ export default class CategoriesModule {
         ]);
 
         if (detailsRes) {
+            // Kept for the View All button, so it opens the same categories the
+            // figures above it were drawn from (#359).
+            this._detailScope = detailsRes.scope || null;
             this.updateAnalyticsFromServer(detailsRes);
             this.renderCategorySpendingChartFromServer(detailsRes.monthlySpending, category.color, detailsRes.budget, detailsRes.budgetPeriod);
         }
@@ -633,16 +645,27 @@ export default class CategoriesModule {
         if (deleteBtn) deleteBtn.style.display = (isReadShared || isWriteShared) ? 'none' : '';
     }
 
+    /**
+     * The date window and account the Category Details panel is currently
+     * showing, from its period/account selectors. Shared by the details
+     * fetch and the View All drill-down so the opened list covers exactly
+     * the window the panel's figures were computed over (#361).
+     */
+    _detailWindow(months = null) {
+        const periodSelect = document.getElementById('category-chart-period');
+        const accountSelect = document.getElementById('category-chart-account');
+        const m = months || (periodSelect ? parseInt(periodSelect.value) : 12);
+        const accountId = accountSelect ? accountSelect.value : '';
+        const now = new Date();
+        const startDate = new Date(now.getFullYear(), now.getMonth() - m, 1);
+        const startStr = `${startDate.getFullYear()}-${String(startDate.getMonth() + 1).padStart(2, '0')}-01`;
+        const endStr = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+        return { startStr, endStr, accountId };
+    }
+
     async fetchCategoryDetails(categoryId, months = null) {
         try {
-            const periodSelect = document.getElementById('category-chart-period');
-            const accountSelect = document.getElementById('category-chart-account');
-            const m = months || (periodSelect ? parseInt(periodSelect.value) : 12);
-            const accountId = accountSelect ? accountSelect.value : '';
-            const now = new Date();
-            const startDate = new Date(now.getFullYear(), now.getMonth() - m, 1);
-            const startStr = `${startDate.getFullYear()}-${String(startDate.getMonth() + 1).padStart(2, '0')}-01`;
-            const endStr = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+            const { startStr, endStr, accountId } = this._detailWindow(months);
 
             let url = `/apps/budget/api/categories/${categoryId}/details?startDate=${startStr}&endDate=${endStr}`;
             if (accountId) {
@@ -725,15 +748,65 @@ export default class CategoriesModule {
             return;
         }
 
-        container.innerHTML = transactions.map(transaction => `
-            <div class="transaction-item">
-                <div class="transaction-description">${this.escapeHtml(transaction.description || '')}</div>
+        container.innerHTML = transactions.map(transaction => {
+            // A split transaction has no category of its own, so it is listed at
+            // the share that belongs to this category — the same figure the
+            // total above counted — with the whole transaction named underneath
+            // (#359).
+            const isSplit = !!transaction.isSplit;
+            const whole = transaction.transactionAmount ?? transaction.amount;
+            const showsWholeToo = isSplit
+                && Math.abs(Math.abs(transaction.amount) - Math.abs(whole)) > 0.005;
+            // A part may be negative — a receipt's discount line — which flips
+            // the row's direction, so take the sign from the share rather than
+            // from the transaction's own type.
+            const signed = transaction.type === 'credit' ? transaction.amount : -transaction.amount;
+            const isInbound = signed >= 0;
+            const partsTitle = isSplit && transaction.splitCategories
+                ? transaction.splitCategories
+                    .map(part => this.escapeHtml((part.categoryName || t('budget', 'Uncategorized'))
+                        + ': ' + this.formatCurrency(part.amount)))
+                    .join('&#10;')
+                : '';
+
+            return `
+            <div class="transaction-item"${partsTitle ? ` title="${partsTitle}"` : ''}>
+                <div class="transaction-description">
+                    ${this.escapeHtml(transaction.description || '')}
+                    ${isSplit ? `<span class="split-indicator" title="${t('budget', 'Part of a split transaction. The amount shown is the part in this category.')}">${t('budget', 'Split part')}</span>` : ''}
+                    ${showsWholeToo ? `<span class="transaction-split-whole">${t('budget', 'Split part of {total}', { total: this.formatCurrency(Math.abs(whole)) })}</span>` : ''}
+                </div>
                 <div class="transaction-date">${this.formatDate(transaction.date)}</div>
-                <div class="transaction-amount ${transaction.type}">
-                    ${transaction.type === 'credit' ? '+' : '-'}${this.formatCurrency(Math.abs(transaction.amount))}
+                <div class="transaction-amount ${isInbound ? 'credit' : 'debit'}">
+                    ${isInbound ? '+' : '-'}${this.formatCurrency(Math.abs(transaction.amount))}
                 </div>
             </div>
-        `).join('');
+        `;
+        }).join('');
+    }
+
+    /**
+     * Open the Transactions view filtered to this category — the panel lists
+     * only the five most recent, and until now this button did nothing at all
+     * (#359).
+     */
+    viewAllCategoryTransactions() {
+        const category = this._currentCategory || this.selectedCategory;
+        if (!category) return;
+
+        const ids = this._detailScope?.categoryIds?.length
+            ? this._detailScope.categoryIds
+            : [category.id];
+
+        // No direction filter: the netted figures and the Recent Transactions
+        // list this button sits under are direction-blind, so the drill-down
+        // must show refund credits too, not just the debits. And it covers
+        // the same window and account the panel's figures do — an all-time
+        // all-accounts list could never reconcile with them (#361).
+        const { startStr, endStr, accountId } = this._detailWindow();
+        this.app.openTransactionsForCategory(ids, {
+            type: '', dateFrom: startStr, dateTo: endStr, accountId,
+        });
     }
 
     renderCategorySpendingChartFromServer(monthlySpending, categoryColor, budget = 0, budgetPeriod = 'monthly') {
@@ -1128,7 +1201,7 @@ export default class CategoriesModule {
 
         if (!response.ok) {
             const error = await response.json().catch(() => ({}));
-            throw new Error(error.error || t('budget', 'Failed to delete category'));
+            throw new Error(serverErrorMessage(error, t('budget', 'Failed to delete category')));
         }
         return { deleted: true, reassigned: reassign };
     }
@@ -1185,7 +1258,7 @@ export default class CategoriesModule {
                 } else {
                     const error = await response.json();
                     const category = this.findCategoryById(categoryId);
-                    errors.push(`${category?.name || categoryId}: ${error.error || t('budget', 'Failed to delete')}`);
+                    errors.push(`${category?.name || categoryId}: ${serverErrorMessage(error, t('budget', 'Failed to delete'))}`);
                 }
             } catch (error) {
                 const category = this.findCategoryById(categoryId);
@@ -1353,7 +1426,7 @@ export default class CategoriesModule {
                 }
             } else {
                 const error = await response.json();
-                throw new Error(error.error || t('budget', 'Failed to save category'));
+                throw new Error(serverErrorMessage(error, t('budget', 'Failed to save category')));
             }
         } catch (error) {
             console.error('Failed to save category:', error);
@@ -1386,7 +1459,7 @@ export default class CategoriesModule {
                 let message = t('budget', 'Failed to create default categories');
                 try {
                     const error = await response.json();
-                    message = error.error || message;
+                    message = serverErrorMessage(error, message);
                 } catch (e) {
                     // Response wasn't JSON (e.g. server error page)
                 }
@@ -2127,8 +2200,11 @@ export default class CategoriesModule {
                 : effectiveBudgetAmount;
 
             const remaining = budget - spent;
+            // Spent is netted and can be negative (refunds exceeded spending,
+            // #361). A negative width is invalid CSS — the declaration would
+            // be dropped and the fill would paint FULL — so clamp at zero.
             const percentage = budget > 0
-                ? Math.min((spent / budget) * 100, 100)
+                ? Math.min(Math.max((spent / budget) * 100, 0), 100)
                 : (spent > 0 && rolloverEnabled && carried !== 0 ? 100 : 0);
             const isIncome = category.type === 'income';
 
@@ -2288,13 +2364,23 @@ export default class CategoriesModule {
 
     async recalculateCategorySpending(categoryId, period) {
         try {
-            // Get date range for the period
+            // Get date range for the period — same reference month as the
+            // bulk load (calculateCategorySpending), or the refreshed figure
+            // covers a different window than every other row on the page
             const startDay = period === 'monthly' ? parseInt(this.app.settings?.budget_start_day || '1', 10) : 1;
-            const dateRange = formatters.getPeriodDateRange(period, startDay);
+            const referenceDate = this.budgetMonth ? `${this.budgetMonth}-15` : null;
+            const dateRange = formatters.getPeriodDateRange(period, startDay, referenceDate);
+
+            // Same direction as the bulk load: income categories are measured
+            // by credits. Omitting the type made the netted response answer
+            // debit-primary, flipping an income category's Spent to a large
+            // negative until the next full reload (#361).
+            const category = (this.app.categories || []).find(c => c.id === categoryId);
+            const txType = category?.type === 'income' ? 'credit' : 'debit';
 
             // Fetch spending for this category in the period
             const response = await fetch(
-                OC.generateUrl(`/apps/budget/api/categories/spending?startDate=${dateRange.start}&endDate=${dateRange.end}`),
+                OC.generateUrl(`/apps/budget/api/categories/spending?startDate=${dateRange.start}&endDate=${dateRange.end}&transactionType=${txType}`),
                 {
                     headers: { 'requesttoken': OC.requestToken }
                 }

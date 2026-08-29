@@ -222,6 +222,24 @@ class RuleActionApplicator {
 
 		switch ($type) {
 			case 'set_category':
+				// A split transaction's categories live on its parts, and its own
+				// category_id is deliberately NULL. Writing one here leaves a row
+				// claiming a category while still carrying its own breakdown, and
+				// every per-category total then counts it twice -- at its full
+				// amount and again part by part. TransactionService::update has
+				// refused this since #356, but a rule run writes through the mapper
+				// and went around that guard, so "Run rule now" kept producing the
+				// damaged rows (#360). Every other action still applies -- only the
+				// category is off limits.
+				// is_split is tri-state: a NULL flag on a PERSISTED row may
+				// be a pre-#351 split whose parts this applicator cannot see,
+				// so the category stays off limits for those too (#360). An
+				// unsaved entity (no id) cannot have parts, so its NULL flag
+				// is just "not set yet" and rules apply as normal.
+				$isSplit = $transaction->getIsSplit();
+				if ($isSplit === true || ($isSplit === null && $transaction->getId() !== null)) {
+					break;
+				}
 				if ($this->shouldApply($type, $behavior, $transaction->getCategoryId(), $appliedActions)) {
 					// Category must be accessible to the acting user (own or shared)
 					if ($this->canUseCategory((int)$value, $userId)) {

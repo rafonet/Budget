@@ -7,6 +7,7 @@ import { CriteriaBuilder } from './components/CriteriaBuilder.js';
 import { ActionBuilder } from './components/ActionBuilder.js';
 import { showSuccess, showError, showWarning, showInfo } from '../../utils/notifications.js';
 import { translate as t, translatePlural as n } from '@nextcloud/l10n';
+import { serverErrorMessage } from '../../utils/helpers.js';
 
 export default class RulesModule {
     constructor(app) {
@@ -919,7 +920,7 @@ export default class RulesModule {
 
             if (!response.ok) {
                 const error = await response.json();
-                throw new Error(error.error || 'Failed to preview rule');
+                throw new Error(serverErrorMessage(error, 'Failed to preview rule'));
             }
 
             const result = await response.json();
@@ -975,8 +976,7 @@ export default class RulesModule {
 
         // Render matches
         result.matches.forEach(match => {
-            const category = match.categoryId ? this.categories.find(c => c.id === match.categoryId) : null;
-            const categoryName = category ? category.name : `<em>${t('budget', 'Uncategorized')}</em>`;
+            const categoryName = this._ruleCategoryLabel(match);
 
             const row = document.createElement('tr');
             row.innerHTML = `
@@ -989,6 +989,23 @@ export default class RulesModule {
         });
 
         previewSection.style.display = 'block';
+    }
+
+    /**
+     * The Category cell for a row in the rule preview and run-result tables.
+     *
+     * A split transaction's categories live on its parts, so its own is NULL
+     * and a rule leaves it that way (#360) — calling it "Uncategorized" both
+     * misreads the row and implies a change that is not coming.
+     */
+    _ruleCategoryLabel(row) {
+        if (row.isSplit || row.is_split) {
+            return `<span class="split-category">${this.escapeHtml(t('budget', 'Split'))}</span>`;
+        }
+        const category = row.categoryId ? this.categories.find(c => c.id === row.categoryId) : null;
+        return category
+            ? this.escapeHtml(category.name)
+            : `<em>${this.escapeHtml(t('budget', 'Uncategorized'))}</em>`;
     }
 
     async runRuleNow() {
@@ -1028,7 +1045,7 @@ export default class RulesModule {
 
             if (!response.ok) {
                 const error = await response.json();
-                throw new Error(error.error || 'Failed to run rule');
+                throw new Error(serverErrorMessage(error, 'Failed to run rule'));
             }
 
             const result = await response.json();
@@ -1115,7 +1132,7 @@ export default class RulesModule {
 
         if (!response.ok) {
             const error = await response.json();
-            throw new Error(error.error || 'Failed to save rule');
+            throw new Error(serverErrorMessage(error, 'Failed to save rule'));
         }
 
         const savedRule = await response.json();
@@ -1177,8 +1194,7 @@ export default class RulesModule {
         // Display all updated transactions with their new values
         result.applied.forEach(item => {
             // Use the updated categoryId from the backend
-            const category = item.categoryId ? this.categories.find(c => c.id === item.categoryId) : null;
-            const categoryName = category ? category.name : `<em>${t('budget', 'Uncategorized')}</em>`;
+            const categoryName = this._ruleCategoryLabel(item);
 
             const row = document.createElement('tr');
             row.innerHTML = `
@@ -1223,7 +1239,7 @@ export default class RulesModule {
 
             if (!response.ok) {
                 const error = await response.json().catch(() => ({}));
-                throw new Error(error.error || 'Failed to save rule');
+                throw new Error(serverErrorMessage(error, 'Failed to save rule'));
             }
 
             showSuccess(isEdit ? t('budget', 'Rule updated successfully') : t('budget', 'Rule created successfully'));
@@ -1462,7 +1478,7 @@ export default class RulesModule {
         });
         if (!response.ok) {
             const error = await response.json().catch(() => ({}));
-            throw new Error(error.error || 'Failed to create rule');
+            throw new Error(serverErrorMessage(error, 'Failed to create rule'));
         }
 
         // The create endpoint always makes new rules active; restore a disabled
@@ -1683,7 +1699,7 @@ export default class RulesModule {
 
             if (!response.ok) {
                 const error = await response.json();
-                throw new Error(error.error || 'Failed to update rule');
+                throw new Error(serverErrorMessage(error, 'Failed to update rule'));
             }
 
             // Update local state
@@ -1748,7 +1764,7 @@ export default class RulesModule {
 
             if (!response.ok) {
                 const error = await response.json();
-                throw new Error(error.error || 'Failed to run rule');
+                throw new Error(serverErrorMessage(error, 'Failed to run rule'));
             }
 
             const result = await response.json();
@@ -1799,7 +1815,7 @@ export default class RulesModule {
 
             if (!response.ok) {
                 const error = await response.json();
-                throw new Error(error.error || 'Failed to run group rules');
+                throw new Error(serverErrorMessage(error, 'Failed to run group rules'));
             }
 
             const result = await response.json();

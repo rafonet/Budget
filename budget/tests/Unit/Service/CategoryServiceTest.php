@@ -12,6 +12,7 @@ use OCA\Budget\Db\TagMapper;
 use OCA\Budget\Db\TagSet;
 use OCA\Budget\Db\TagSetMapper;
 use OCA\Budget\Db\TransactionMapper;
+use OCA\Budget\Db\TransactionSplitMapper;
 use OCA\Budget\Db\TransactionTagMapper;
 use OCA\Budget\Service\CategoryService;
 use OCP\AppFramework\Db\DoesNotExistException;
@@ -25,6 +26,7 @@ class CategoryServiceTest extends TestCase {
     private TagSetMapper $tagSetMapper;
     private TagMapper $tagMapper;
     private TransactionTagMapper $transactionTagMapper;
+    private TransactionSplitMapper $splitMapper;
 
     protected function setUp(): void {
         $this->categoryMapper = $this->createMock(CategoryMapper::class);
@@ -32,6 +34,7 @@ class CategoryServiceTest extends TestCase {
         $this->tagSetMapper = $this->createMock(TagSetMapper::class);
         $this->tagMapper = $this->createMock(TagMapper::class);
         $this->transactionTagMapper = $this->createMock(TransactionTagMapper::class);
+        $this->splitMapper = $this->createMock(TransactionSplitMapper::class);
 
         $l = $this->createMock(IL10N::class);
         $l->method('t')->willReturnCallback(function (string $text, array $params = []) {
@@ -56,7 +59,10 @@ class CategoryServiceTest extends TestCase {
             $this->transactionTagMapper,
             $l,
             $carryoverService,
-            $recurringBudgetService
+            $recurringBudgetService,
+            null,
+            null,
+            $this->splitMapper
         );
     }
 
@@ -85,6 +91,7 @@ class CategoryServiceTest extends TestCase {
         $category->setBudgetAmount($data['budgetAmount']);
         $category->setSortOrder($data['sortOrder']);
         $category->setExcludedFromBudget($data['excludedFromBudget'] ?? false);
+        $category->setExcludedFromReports($data['excludedFromReports'] ?? false);
         $category->setCreatedAt('2026-01-01 00:00:00');
         $category->setUpdatedAt('2026-01-01 00:00:00');
         return $category;
@@ -291,6 +298,63 @@ class CategoryServiceTest extends TestCase {
         $this->service->deleteWithReassign(1, 'user1');
     }
 
+    /**
+     * findByCategory() is deliberately split-blind, so a category referenced
+     * only by split parts sails through the guard silently -- but the split
+     * rows must still degrade to uncategorized, not dangle on a deleted
+     * category id (#360).
+     */
+    public function testDeleteClearsSplitCategoryReferencesWhenOnlySplitsUseIt(): void {
+        $category = $this->makeCategory(['id' => 1]);
+        $this->categoryMapper->method('find')->willReturn($category);
+        $this->categoryMapper->method('findChildren')->willReturn([]);
+        $this->transactionMapper->method('findByCategory')->willReturn([]);
+        $this->tagSetMapper->method('findByCategory')->willReturn([]);
+
+        $this->splitMapper->expects($this->once())
+            ->method('clearCategory')
+            ->with([1]);
+
+        $this->service->delete(1, 'user1');
+    }
+
+    public function testDeleteWithReassignClearsSplitCategoryReferences(): void {
+        $category = $this->makeCategory(['id' => 1]);
+        $this->categoryMapper->method('find')->willReturn($category);
+        $this->categoryMapper->method('findChildren')->willReturn([]);
+        $this->transactionMapper->method('findByCategory')->willReturn([]);
+        $this->tagSetMapper->method('findByCategory')->willReturn([]);
+
+        $this->splitMapper->expects($this->once())
+            ->method('clearCategory')
+            ->with([1]);
+
+        $this->service->deleteWithReassign(1, 'user1');
+    }
+
+    public function testDeleteWithReassignClearsSplitCategoryReferencesForDescendantsToo(): void {
+        $parent = $this->makeCategory(['id' => 1]);
+        $child = $this->makeCategory(['id' => 2, 'parentId' => 1]);
+        $this->categoryMapper->method('find')
+            ->willReturnCallback(fn (int $id) => $id === 1 ? $parent : $child);
+        $this->categoryMapper->method('findChildren')
+            ->willReturnCallback(fn (string $u, int $pid) => $pid === 1 ? [$child] : []);
+        $this->transactionMapper->method('findByCategory')->willReturn([]);
+        $this->tagSetMapper->method('findByCategory')->willReturn([]);
+
+        $cleared = [];
+        $this->splitMapper->method('clearCategory')
+            ->willReturnCallback(function (array $ids) use (&$cleared) {
+                $cleared = array_merge($cleared, $ids);
+                return 0;
+            });
+
+        $this->service->deleteWithReassign(1, 'user1');
+
+        sort($cleared);
+        $this->assertSame([1, 2], $cleared);
+    }
+
     public function testDeleteCascadesTagSetsAndTags(): void {
         $category = $this->makeCategory();
         $this->categoryMapper->method('find')->willReturn($category);
@@ -431,17 +495,42 @@ class CategoryServiceTest extends TestCase {
     public function testGetAllCategorySpendingTransformsData(): void {
         $this->transactionMapper->method('getSpendingSummary')
             ->willReturn([
-                ['id' => 1, 'total' => -150.50, 'name' => 'Food', 'color' => '#ff0000', 'count' => 10],
-                ['id' => 2, 'total' => -80.00, 'name' => 'Transport', 'color' => '#00ff00', 'count' => 5],
+                ['id' => 1, 'total' => 150.50, 'name' => 'Food', 'color' => '#ff0000', 'count' => 10],
+                ['id' => 2, 'total' => 80.00, 'name' => 'Transport', 'color' => '#00ff00', 'count' => 5],
             ]);
 
         $result = $this->service->getAllCategorySpending('user1', '2026-01-01', '2026-01-31');
 
         $this->assertCount(2, $result);
         $this->assertEquals(1, $result[0]['categoryId']);
-        $this->assertEquals(150.50, $result[0]['spent']);  // abs value
+        $this->assertEquals(150.50, $result[0]['spent']);
         $this->assertEquals('Food', $result[0]['name']);
         $this->assertEquals(10, $result[0]['count']);
+    }
+
+    public function testGetAllCategorySpendingKeepsNetNegativeSpending(): void {
+        // A month where refunds exceed the spending must come through
+        // negative, not flipped to look like money spent (#361).
+        $this->transactionMapper->method('getSpendingSummary')
+            ->willReturn([
+                ['id' => 5, 'total' => -79.32, 'name' => 'Phone', 'color' => null, 'count' => 4],
+            ]);
+
+        $result = $this->service->getAllCategorySpending('user1', '2026-08-01', '2026-08-31');
+
+        $this->assertEqualsWithDelta(-79.32, $result[0]['spent'], 0.001);
+    }
+
+    public function testGetAllCategorySpendingRequestsNettedTotals(): void {
+        // The Budget page's Spent figure must net refund credits against the
+        // debits — the same netting every other budget surface got in #361 —
+        // so the mapper is asked for netted totals, not a one-direction sum.
+        $this->transactionMapper->expects($this->once())
+            ->method('getSpendingSummary')
+            ->with('user1', '2026-08-01', '2026-08-31', null, [], true, false, null, 'debit', true)
+            ->willReturn([]);
+
+        $this->service->getAllCategorySpending('user1', '2026-08-01', '2026-08-31');
     }
 
     // ===== getBudgetAnalysis() =====
@@ -715,5 +804,187 @@ class CategoryServiceTest extends TestCase {
         $created = $this->service->createDefaultCategories('user1');
 
         $this->assertCount(0, $created, 'a fully-seeded account must create nothing');
+    }
+
+    // ===== Category Details scope (#359) =====
+
+    /**
+     * A tree of Food(1) > Groceries(2) > Fruit(3), plus Household(4) under
+     * Food and an unrelated top-level Transport(9).
+     *
+     * @return Category[]
+     */
+    private function detailTree(array $overrides = []): array {
+        return [
+            $this->makeCategory(['id' => 1, 'name' => 'Food', 'parentId' => null]),
+            $this->makeCategory(array_merge(['id' => 2, 'name' => 'Groceries', 'parentId' => 1], $overrides[2] ?? [])),
+            $this->makeCategory(array_merge(['id' => 3, 'name' => 'Fruit', 'parentId' => 2], $overrides[3] ?? [])),
+            $this->makeCategory(array_merge(['id' => 4, 'name' => 'Household', 'parentId' => 1], $overrides[4] ?? [])),
+            $this->makeCategory(['id' => 9, 'name' => 'Transport', 'parentId' => null]),
+        ];
+    }
+
+    /**
+     * @return int[] the category ids getCategorySummary was asked about
+     */
+    private function captureDetailScope(array $tree, int $selectedId = 1): array {
+        $this->categoryMapper->method('findAll')->willReturn($tree);
+        $this->categoryMapper->method('find')->willReturnCallback(
+            function (int $id) use ($tree) {
+                foreach ($tree as $category) {
+                    if ($category->getId() === $id) {
+                        return $category;
+                    }
+                }
+                throw new DoesNotExistException('missing');
+            }
+        );
+
+        $captured = [];
+        $this->transactionMapper->method('getCategorySummary')
+            ->willReturnCallback(function (string $userId, int $categoryId, ?array $ids) use (&$captured) {
+                $captured = $ids ?? [];
+                return ['count' => 0, 'total' => 0.0];
+            });
+        $this->transactionMapper->method('getCategoryMonthlySpending')->willReturn([]);
+
+        $this->service->getCategoryDetails($selectedId, 'user1');
+
+        return $captured;
+    }
+
+    /**
+     * The count used to roll up direct children only, so a grandchild's
+     * spending was in neither the figures nor the list (#359).
+     */
+    public function testDetailScopeCoversTheWholeSubtree(): void {
+        $ids = $this->captureDetailScope($this->detailTree());
+
+        sort($ids);
+        $this->assertSame([1, 2, 3, 4], $ids);
+    }
+
+    public function testDetailScopeExcludesDescendantsFlaggedOutOfReports(): void {
+        $ids = $this->captureDetailScope($this->detailTree([4 => ['excludedFromReports' => true]]));
+
+        sort($ids);
+        $this->assertSame([1, 2, 3], $ids);
+        $this->assertNotContains(9, $ids, 'an unrelated top-level category is never in scope');
+    }
+
+    public function testDetailScopeKeepsTheSelectedCategoryEvenWhenItIsFlagged(): void {
+        // The user asked for this one; hiding it would show an empty panel with
+        // no explanation.
+        $tree = $this->detailTree();
+        $tree[0]->setExcludedFromReports(true);
+
+        $ids = $this->captureDetailScope($tree);
+
+        $this->assertContains(1, $ids);
+    }
+
+    public function testDetailScopeStopsAtAnExcludedBranch(): void {
+        // Groceries is out, so Fruit under it goes with it.
+        $ids = $this->captureDetailScope($this->detailTree([2 => ['excludedFromReports' => true]]));
+
+        sort($ids);
+        $this->assertSame([1, 4], $ids);
+    }
+
+    public function testDetailsReportsTheScopeItUsed(): void {
+        $tree = $this->detailTree();
+        $this->categoryMapper->method('findAll')->willReturn($tree);
+        $this->categoryMapper->method('find')->willReturn($tree[0]);
+        $this->transactionMapper->method('getCategorySummary')->willReturn(['count' => 3, 'total' => 30.0]);
+        $this->transactionMapper->method('getCategoryMonthlySpending')->willReturn([
+            ['month' => '2026-01', 'total' => 30.0, 'count' => 3, 'splitCount' => 2],
+        ]);
+
+        $details = $this->service->getCategoryDetails(1, 'user1');
+
+        $this->assertTrue($details['scope']['includesSubcategories']);
+        $this->assertSame('expense', $details['scope']['type']);
+        $this->assertSame(2, $details['scope']['splitCount']);
+        $this->assertContains(2, $details['scope']['categoryIds']);
+    }
+
+    /**
+     * The panel's figures and its transaction list have to cover the same
+     * categories, or it reports more transactions than it can show — which is
+     * what #359 was reported as.
+     */
+    public function testTransactionsUseTheSameScopeAsTheFigures(): void {
+        $tree = $this->detailTree();
+        $this->categoryMapper->method('findAll')->willReturn($tree);
+        $this->categoryMapper->method('find')->willReturn($tree[0]);
+
+        $summaryIds = [];
+        $this->transactionMapper->method('getCategorySummary')
+            ->willReturnCallback(function (string $userId, int $categoryId, ?array $ids) use (&$summaryIds) {
+                $summaryIds = $ids ?? [];
+                return ['count' => 0, 'total' => 0.0];
+            });
+        $this->transactionMapper->method('getCategoryMonthlySpending')->willReturn([]);
+
+        $listIds = [];
+        $this->transactionMapper->method('findCategoryTransactionRows')
+            ->willReturnCallback(function (string $userId, array $ids, int $limit) use (&$listIds) {
+                $listIds = $ids;
+                return [];
+            });
+
+        $this->service->getCategoryDetails(1, 'user1');
+        $this->service->getCategoryTransactions(1, 'user1', 5);
+
+        sort($summaryIds);
+        sort($listIds);
+        $this->assertSame($summaryIds, $listIds);
+    }
+
+    public function testCategoryTransactionsMarkTheInScopePartsOfASplit(): void {
+        $tree = $this->detailTree();
+        $this->categoryMapper->method('findAll')->willReturn($tree);
+        $this->categoryMapper->method('find')->willReturn($tree[0]);
+        $this->transactionMapper->method('findCategoryTransactionRows')->willReturn([
+            ['id' => 7, 'isSplit' => true, 'amount' => 12.40, 'transactionAmount' => 82.40],
+            ['id' => 8, 'isSplit' => false, 'amount' => 5.00, 'transactionAmount' => 5.00],
+        ]);
+
+        $splitMapper = $this->createMock(\OCA\Budget\Db\TransactionSplitMapper::class);
+        $splitMapper->method('findByTransactionIds')->willReturn([
+            7 => [
+                ['categoryId' => 2, 'categoryName' => 'Groceries', 'amount' => 12.40],
+                ['categoryId' => 9, 'categoryName' => 'Transport', 'amount' => 70.00],
+            ],
+        ]);
+        $service = $this->serviceWithSplitMapper($splitMapper);
+
+        $rows = $service->getCategoryTransactions(1, 'user1', 5);
+
+        $this->assertTrue($rows[0]['splitCategories'][0]['inCategory']);
+        $this->assertFalse($rows[0]['splitCategories'][1]['inCategory']);
+        $this->assertArrayNotHasKey('splitCategories', $rows[1]);
+    }
+
+    private function serviceWithSplitMapper($splitMapper): CategoryService {
+        $l = $this->createMock(IL10N::class);
+        $l->method('t')->willReturnCallback(fn(string $text, array $params = []) => $text);
+        $carryoverService = $this->createMock(\OCA\Budget\Service\BudgetCarryoverService::class);
+        $recurringBudgetService = $this->createMock(\OCA\Budget\Service\RecurringBudgetService::class);
+
+        return new CategoryService(
+            $this->categoryMapper,
+            $this->transactionMapper,
+            $this->createMock(BudgetSnapshotMapper::class),
+            $this->tagSetMapper,
+            $this->tagMapper,
+            $this->transactionTagMapper,
+            $l,
+            $carryoverService,
+            $recurringBudgetService,
+            null,
+            null,
+            $splitMapper
+        );
     }
 }
